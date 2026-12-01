@@ -13,6 +13,9 @@ import (
 	"github.com/triageagent-dev/alwayson/internal/gemini"
 	"github.com/triageagent-dev/alwayson/internal/kube"
 	"github.com/triageagent-dev/alwayson/internal/logger"
+	mcpclient "github.com/triageagent-dev/alwayson/internal/mcp/client"
+	mcpserver "github.com/triageagent-dev/alwayson/internal/mcp/server"
+	"github.com/triageagent-dev/alwayson/internal/version"
 )
 
 func main() {
@@ -69,6 +72,9 @@ func run() error {
 		Int("dedupMaxKeys", cfg.DedupMaxKeys).
 		Bool("gemini", cfg.Gemini).
 		Str("geminiAuth", cfg.GeminiAuth).
+		Int("mcpServers", len(cfg.MCPServers)).
+		Str("mcpListen", cfg.MCPListen).
+		Str("version", version.Version).
 		Float32("qps", restCfg.QPS).
 		Int("burst", restCfg.Burst).
 		Msg("connected to cluster")
@@ -94,6 +100,27 @@ func run() error {
 		}
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var mcpMgr *mcpclient.Manager
+	if len(cfg.MCPServers) > 0 {
+		mcpMgr = mcpclient.Connect(ctx, cfg.MCPClientSpecs(), log)
+		defer func() {
+			if err := mcpMgr.Close(); err != nil {
+				log.Warn().Err(err).Msg("mcp client close")
+			}
+		}()
+	}
+
+	if cfg.MCPListen != "" {
+		info := version.Current(cluster.Context, cluster.Server)
+		srv := mcpserver.New(cfg.MCPListen, info, log)
+		if err := srv.Start(ctx); err != nil {
+			return fmt.Errorf("mcp listen %s: %w", cfg.MCPListen, err)
+		}
+	}
+
 	ctrl := controller.New(client, controller.Options{
 		Namespace:    cfg.Namespace,
 		Resync:       cfg.Resync,
@@ -102,10 +129,8 @@ func run() error {
 		DedupWindow:  cfg.DedupWindow,
 		DedupMaxKeys: cfg.DedupMaxKeys,
 		Gemini:       gem,
+		MCP:          mcpMgr,
 	}, log)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	return ctrl.Run(ctx)
 }

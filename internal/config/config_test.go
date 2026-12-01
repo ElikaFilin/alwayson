@@ -2,6 +2,7 @@ package config
 
 import (
 	"flag"
+	"strings"
 	"testing"
 	"time"
 )
@@ -46,6 +47,9 @@ func TestDefaultFlags(t *testing.T) {
 	if c.GeminiTimeout != 30*time.Second {
 		t.Fatalf("GeminiTimeout default = %s, want 30s", c.GeminiTimeout)
 	}
+	if len(c.MCPServers) != 0 || len(c.MCPHeaders) != 0 || c.MCPListen != "" {
+		t.Fatalf("mcp defaults: servers=%v headers=%v listen=%q", c.MCPServers, c.MCPHeaders, c.MCPListen)
+	}
 }
 
 func TestParseFlags(t *testing.T) {
@@ -74,6 +78,12 @@ func TestParseFlags(t *testing.T) {
 		"--gemini-fast-model=gemini-3.5-flash-lite",
 		"--gemini-live-model=gemini-3.8-live",
 		"--gemini-timeout=15s",
+		"--mcp-server=github=https://api.example/mcp",
+		"--mcp-server=local=http://127.0.0.1:8090",
+		"--mcp-server=stdio=cmd:npx -y demo-server",
+		"--mcp-header=github:X-Trace=abc",
+		"--mcp-header=github:Authorization=Bearer tok",
+		"--mcp-listen=:8090",
 	}
 	if err := fs.Parse(args); err != nil {
 		t.Fatal(err)
@@ -111,6 +121,24 @@ func TestParseFlags(t *testing.T) {
 	if c.GeminiTimeout != 15*time.Second {
 		t.Fatalf("GeminiTimeout = %s, want 15s", c.GeminiTimeout)
 	}
+	if c.MCPListen != ":8090" {
+		t.Fatalf("MCPListen = %q, want :8090", c.MCPListen)
+	}
+	if len(c.MCPServers) != 3 {
+		t.Fatalf("MCPServers = %+v", c.MCPServers)
+	}
+	if c.MCPServers[0].Name != "github" || c.MCPServers[0].URL != "https://api.example/mcp" {
+		t.Fatalf("server 0: %+v", c.MCPServers[0])
+	}
+	if c.MCPServers[1].Name != "local" || c.MCPServers[1].URL != "http://127.0.0.1:8090/mcp" {
+		t.Fatalf("server 1 (path should default to /mcp): %+v", c.MCPServers[1])
+	}
+	if c.MCPServers[2].Name != "stdio" || strings.Join(c.MCPServers[2].Command, " ") != "npx -y demo-server" {
+		t.Fatalf("server 2: %+v", c.MCPServers[2])
+	}
+	if len(c.MCPHeaders) != 2 || c.MCPHeaders[0].Server != "github" || c.MCPHeaders[0].Key != "X-Trace" || c.MCPHeaders[0].Value != "abc" {
+		t.Fatalf("MCPHeaders = %+v", c.MCPHeaders)
+	}
 }
 
 func TestValidateRejectsBadValues(t *testing.T) {
@@ -138,5 +166,60 @@ func TestValidateRejectsBadValues(t *testing.T) {
 	c.GeminiAuth = "oauth"
 	if err := c.Validate(); err == nil {
 		t.Fatal("expected invalid gemini-auth to fail")
+	}
+}
+
+func TestParseMCPServerAndHeader(t *testing.T) {
+	if _, err := ParseMCPServer("nope"); err == nil {
+		t.Fatal("expected bare value to fail")
+	}
+	if _, err := ParseMCPServer("=http://x"); err == nil {
+		t.Fatal("expected empty name to fail")
+	}
+	if _, err := ParseMCPHeader("nope"); err == nil {
+		t.Fatal("expected bare header to fail")
+	}
+	h, err := ParseMCPHeader("foo:Authorization=Bearer a=b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Server != "foo" || h.Key != "Authorization" || h.Value != "Bearer a=b" {
+		t.Fatalf("header: %+v", h)
+	}
+}
+
+func TestValidateRejectsDuplicateMCPServer(t *testing.T) {
+	c := Default()
+	c.MCPServers = []MCPServer{{Name: "a", URL: "http://127.0.0.1:8090/mcp"}, {Name: "a", URL: "http://127.0.0.1:8091/mcp"}}
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected duplicate --mcp-server name to fail")
+	}
+}
+
+func TestTokenEnvName(t *testing.T) {
+	if got := TokenEnvName("github"); got != "MCP_GITHUB_TOKEN" {
+		t.Fatalf("got %s", got)
+	}
+	if got := TokenEnvName("my-server"); got != "MCP_MY_SERVER_TOKEN" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+func TestMCPClientSpecsBearerFromEnv(t *testing.T) {
+	t.Setenv("MCP_GITHUB_TOKEN", "secret-token")
+	c := Default()
+	c.MCPServers = []MCPServer{{Name: "github", URL: "https://api.example/mcp"}}
+	specs := c.MCPClientSpecs()
+	if len(specs) != 1 {
+		t.Fatalf("specs = %+v", specs)
+	}
+	if got := specs[0].Headers.Get("Authorization"); got != "Bearer secret-token" {
+		t.Fatalf("Authorization = %q", got)
+	}
+	// explicit header wins
+	c.MCPHeaders = []MCPHeader{{Server: "github", Key: "Authorization", Value: "Bearer explicit"}}
+	specs = c.MCPClientSpecs()
+	if got := specs[0].Headers.Get("Authorization"); got != "Bearer explicit" {
+		t.Fatalf("explicit Authorization = %q", got)
 	}
 }

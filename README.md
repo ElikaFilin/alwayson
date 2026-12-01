@@ -70,7 +70,7 @@ SIGINT and SIGTERM stop the informer cleanly after the cache has synced.
 | `--resync` | `0` (disabled) | Informer resync period |
 | `--log-level` | `info` | `trace`, `debug`, `info`, `warn`, or `error` |
 | `--log-format` | `console` | `json` or `console` |
-| `--skip-info` | `false` | Skip events that would be logged at info (Normal adds). Warning events and lifecycle logs still print; Normal update/delete stay at debug and follow `--log-level` |
+| `--skip-info` | `true` | Skip events that would be logged at info (Normal adds). Warning events and lifecycle logs still print; Normal update/delete stay at debug and follow `--log-level` |
 | `--dedup` | `true` | Collapse repeated Events that share type, reason, involved object, note, and reporting controller |
 | `--dedup-window` | `5m` | Window for that collapse; a summary is logged when it expires |
 | `--dedup-max-keys` | `10000` | Maximum tracked Event keys; idle keys older than twice the window are dropped |
@@ -82,6 +82,9 @@ SIGINT and SIGTERM stop the informer cleanly after the cache has synced.
 | `--gemini-fast-model` | `gemini-3.5-flash-lite` | Model for Summarize/Classify |
 | `--gemini-live-model` | `gemini-3.8-live` | Model for Live sessions |
 | `--gemini-timeout` | `30s` | Timeout per Gemini request |
+| `--mcp-server` | (none) | Repeatable upstream MCP server: `name=url` (Streamable HTTP) or `name=cmd:command args` (stdio). An HTTP URL with an empty path gets `/mcp` appended |
+| `--mcp-header` | (none) | Repeatable HTTP header for an upstream server: `name:Key=Value`. A bearer token can also come from `MCP_<NAME>_TOKEN` |
+| `--mcp-listen` | (disabled) | Listen address for alwayson's MCP server (Streamable HTTP at `/mcp`), e.g. `:8090` |
 | `--qps` | `50` | API server QPS |
 | `--burst` | `100` | API server burst |
 
@@ -115,6 +118,10 @@ internal/config/       flag definitions
 internal/kube/         kubeconfig + client construction
 internal/logger/       zerolog setup
 internal/controller/   SharedInformerFactory + Event handlers
+internal/gemini/       optional Gemini client
+internal/mcp/client/   upstream MCP client manager
+internal/mcp/server/   alwayson MCP server (get_version)
+internal/version/      build version, set via -ldflags
 ```
 
 ## Docker
@@ -155,4 +162,48 @@ export GEMINI_API_KEY=...   # never commit this
 # or, current gcloud account via ADC / Vertex
 gcloud auth application-default login
 ./bin/alwayson --gemini --gemini-auth=adc --gemini-project=my-project
+```
+
+## MCP
+
+alwayson can both **call** MCP servers and **serve** one of its own. It uses the official Go SDK [`github.com/modelcontextprotocol/go-sdk`](https://pkg.go.dev/github.com/modelcontextprotocol/go-sdk). Neither path is wired into Event handling yet: the client manager is stored on the controller, same as the Gemini client.
+
+### Call MCP servers
+
+`--mcp-server` is repeatable. Streamable HTTP is the usual transport; stdio is also supported:
+
+```bash
+./bin/alwayson \
+  --mcp-server=local=http://127.0.0.1:8090/mcp \
+  --mcp-server=github=https://api.githubcopilot.com/mcp/ \
+  --mcp-header=github:Authorization=Bearer "$GITHUB_PAT" \
+  --mcp-server=time=cmd:uvx mcp-server-time
+```
+
+A URL whose path is empty or `/` gets `/mcp` appended, so `--mcp-server=local=http://127.0.0.1:8090` is the same as `...:8090/mcp`.
+
+Instead of `--mcp-header`, a bearer token can come from the environment: `MCP_<NAME>_TOKEN`, with the server name uppercased and non-alphanumeric characters turned into `_`. For `--mcp-server=github=...`, that is `MCP_GITHUB_TOKEN`. An explicit `Authorization` header wins over the env var.
+
+On startup, alwayson connects, initializes, and lists tools on each server. It logs the remote server name, version, and tool names at info. A failed connection is logged at warn and does not stop the controller. Sessions are closed on shutdown.
+
+### Provide an MCP server
+
+`--mcp-listen` (empty by default, meaning off) serves Streamable HTTP at `/mcp` with a single tool, `get_version`. The tool returns build metadata (`version`, `commit`, `buildDate`, `goVersion`) plus the kube context and API server URL when they are known. `make build` injects version, commit, and build date via `-ldflags`; a plain `go build` leaves them as `dev` / `unknown`.
+
+The HTTP server shuts down when the controller context is cancelled (SIGINT/SIGTERM).
+
+```bash
+# still needs a kubeconfig to start the controller
+./bin/alwayson --mcp-listen=:8090 --skip-info
+```
+
+Inspect it with the MCP inspector, or a JSON-RPC initialize POST (the server is stateless, so a bare `tools/call` also works after initialize):
+
+```bash
+npx @modelcontextprotocol/inspector http://127.0.0.1:8090/mcp
+
+curl -sS -X POST http://127.0.0.1:8090/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
 ```

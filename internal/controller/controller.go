@@ -16,6 +16,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/triageagent-dev/alwayson/internal/gemini"
+	mcpclient "github.com/triageagent-dev/alwayson/internal/mcp/client"
 )
 
 // Options configure the Event informer and log filtering.
@@ -42,6 +43,9 @@ type Options struct {
 	// Analyzer is an optional hook for future event classification.
 	// It is accepted and stored, but not invoked.
 	Analyzer EventAnalyzer
+	// MCP is the optional manager for upstream MCP servers. Nil when no
+	// --mcp-server is configured (or none connected). Event handlers do not call it yet.
+	MCP *mcpclient.Manager
 }
 
 // EventAnalyzer is a hook for future Gemini-backed event analysis.
@@ -62,6 +66,7 @@ type Controller struct {
 	deduper  *deduper
 	gemini   *gemini.Client
 	analyzer EventAnalyzer
+	mcp      *mcpclient.Manager
 }
 
 // New builds a controller that watches only events.k8s.io/v1 Events.
@@ -80,6 +85,7 @@ func New(client kubernetes.Interface, opts Options, log zerolog.Logger) *Control
 		skipInfo: opts.SkipInfo,
 		gemini:   opts.Gemini,
 		analyzer: opts.Analyzer,
+		mcp:      opts.MCP,
 	}
 	if opts.Dedup {
 		c.deduper = newDeduper(opts.Clock, opts.DedupWindow, opts.DedupMaxKeys)

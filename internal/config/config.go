@@ -28,6 +28,9 @@ type Config struct {
 	GeminiFastModel     string
 	GeminiLiveModel     string
 	GeminiTimeout       time.Duration
+	MCPServers          []MCPServer
+	MCPHeaders          []MCPHeader
+	MCPListen           string
 	QPS                 float64
 	Burst               int
 }
@@ -96,6 +99,12 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 		"Model ID for Live sessions (default gemini-3.8-live).")
 	fs.DurationVar(&c.GeminiTimeout, "gemini-timeout", c.GeminiTimeout,
 		"Timeout for each Gemini request (default 30s).")
+	fs.Var((*mcpServerList)(&c.MCPServers), "mcp-server",
+		"Upstream MCP server to call, repeatable. Format name=url (Streamable HTTP) or name=cmd:command args (stdio). A URL with an empty path gets /mcp appended.")
+	fs.Var((*mcpHeaderList)(&c.MCPHeaders), "mcp-header",
+		"Extra HTTP header for an upstream MCP server, repeatable. Format name:Key=Value. A bearer token can also come from MCP_<NAME>_TOKEN.")
+	fs.StringVar(&c.MCPListen, "mcp-listen", c.MCPListen,
+		"Listen address for the alwayson MCP server (Streamable HTTP at /mcp). Empty (default) disables it. Example: :8090.")
 	fs.Float64Var(&c.QPS, "qps", c.QPS,
 		"Maximum queries per second to the API server.")
 	fs.IntVar(&c.Burst, "burst", c.Burst,
@@ -134,6 +143,13 @@ func (c *Config) Validate() error {
 	}
 	if c.GeminiTimeout < 0 {
 		return fmt.Errorf("invalid --gemini-timeout %s (must be >= 0)", c.GeminiTimeout)
+	}
+	seen := make(map[string]struct{}, len(c.MCPServers))
+	for _, s := range c.MCPServers {
+		if _, ok := seen[s.Name]; ok {
+			return fmt.Errorf("duplicate --mcp-server name %q", s.Name)
+		}
+		seen[s.Name] = struct{}{}
 	}
 	return nil
 }

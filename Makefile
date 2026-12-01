@@ -1,7 +1,12 @@
-GO      ?= go
-BIN     ?= bin/alwayson
-PKG     ?= ./...
-ARGS    ?=
+GO         ?= go
+BIN        ?= bin/alwayson
+PKG        ?= ./...
+ARGS       ?=
+VERSION    ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+VERSION_PKG := github.com/triageagent-dev/alwayson/internal/version
+LDFLAGS    ?= -X $(VERSION_PKG).Version=$(VERSION) -X $(VERSION_PKG).Commit=$(COMMIT) -X $(VERSION_PKG).BuildDate=$(BUILD_DATE)
 
 .PHONY: all build run test vet lint tidy clean
 
@@ -9,7 +14,7 @@ all: tidy vet test build
 
 build:
 	@mkdir -p $(dir $(BIN))
-	$(GO) build -o $(BIN) ./cmd/alwayson
+	$(GO) build -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/alwayson
 
 run: build
 	./$(BIN) $(ARGS)
