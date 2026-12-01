@@ -42,7 +42,7 @@ func TestGetVersionRoundTrip(t *testing.T) {
 		KubeContext: "trial",
 		APIServer:   "https://k8s.example",
 	}
-	srv := mcpserver.New("unused", info, zerolog.Nop())
+	srv := mcpserver.New("unused", info, zerolog.Nop(), mcpserver.Sources{})
 	hs := httptest.NewServer(srv.Handler())
 	t.Cleanup(hs.Close)
 
@@ -58,8 +58,14 @@ func TestGetVersionRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools) != 1 || tools[0].Name != "get_version" {
-		t.Fatalf("tools = %+v", tools)
+	have := map[string]bool{}
+	for _, tool := range tools {
+		have[tool.Name] = true
+	}
+	for _, name := range []string{"get_version", "get_issues", "get_events", "get_services"} {
+		if !have[name] {
+			t.Fatalf("missing tool %s in %+v", name, tools)
+		}
 	}
 	if !mgr.HasServer("local") || mgr.HasServer("missing") {
 		t.Fatalf("HasServer local/missing = %v/%v", mgr.HasServer("local"), mgr.HasServer("missing"))

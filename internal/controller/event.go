@@ -17,6 +17,7 @@ type Summary struct {
 	ReportingController string
 	EventNamespace      string
 	EventName           string
+	EventUID            string
 	InvolvedKind        string
 	InvolvedNamespace   string
 	InvolvedName        string
@@ -34,6 +35,7 @@ func Summarize(op string, ev *eventsv1.Event) Summary {
 		ReportingController: ev.ReportingController,
 		EventNamespace:      ev.Namespace,
 		EventName:           ev.Name,
+		EventUID:            string(ev.UID),
 		InvolvedKind:        ev.Regarding.Kind,
 		InvolvedNamespace:   ev.Regarding.Namespace,
 		InvolvedName:        ev.Regarding.Name,

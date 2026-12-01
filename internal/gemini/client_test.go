@@ -2,7 +2,12 @@ package gemini
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -189,5 +194,121 @@ func TestSmokeFlashLite(t *testing.T) {
 	}
 	if strings.TrimSpace(res.Text) == "" {
 		t.Fatal("empty model response")
+	}
+}
+
+func TestDecideHitsDecisionsEndpointNotGenerateContent(t *testing.T) {
+	var hits []string
+	var body map[string]any
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, r.Method+" "+r.URL.Path)
+		if strings.Contains(r.URL.Path, "generateContent") {
+			t.Errorf("decision call hit generateContent: %s %s", r.Method, r.URL.Path)
+			http.Error(w, `{"error":{"message":"generateContent should not be used"}}`, http.StatusNotFound)
+			return
+		}
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/decisions") {
+			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+			return
+		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		if err := json.Unmarshal(raw, &body); err != nil {
+			t.Errorf("json body: %v", err)
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"answers": {
+				"severity": {
+					"type": "choice",
+					"choice": "warning",
+					"confidence": 0.81,
+					"probabilities": {"info": 0.05, "warning": 0.81, "critical": 0.14}
+				}
+			},
+			"usage": {"total_tokens": 12, "total_input_tokens": 10, "total_output_tokens": 0}
+		}`))
+	}))
+	t.Cleanup(hs.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	c, err := New(ctx, Config{
+		Auth:          AuthAPIKey,
+		APIKey:        "test-key",
+		DecisionModel: "gemini-decision-1",
+		Timeout:       10 * time.Second,
+		HTTPClient:    hs.Client(),
+		BaseURL:       hs.URL,
+	}, zerolog.Nop())
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := c.DecisionsAvailable(); err != nil {
+		t.Fatalf("DecisionsAvailable: %v", err)
+	}
+
+	res, err := c.Decide(ctx, "Score issues as info, warning, or critical.", "Score this issue about postgres.", nil)
+	if err != nil {
+		t.Fatalf("Decide: %v\nhits=%v", err, hits)
+	}
+	if len(hits) != 1 || hits[0] != "POST /v1beta/decisions" {
+		t.Fatalf("hits = %v, want a single POST /v1beta/decisions", hits)
+	}
+	if body["model"] != "models/gemini-decision-1" {
+		t.Fatalf("request model = %v", body["model"])
+	}
+	qs, _ := body["questions"].(map[string]any)
+	if qs == nil {
+		t.Fatalf("missing questions in %v", body)
+	}
+	sev, _ := qs["severity"].(map[string]any)
+	if sev["type"] != "choice" {
+		t.Fatalf("question type = %v, want choice", sev["type"])
+	}
+	if res == nil || string(res.JSON) == "" {
+		t.Fatal("empty result")
+	}
+	var parsed struct {
+		Severity    string  `json:"severity"`
+		Reason      string  `json:"reason"`
+		Probability float64 `json:"probability"`
+	}
+	if err := json.Unmarshal(res.JSON, &parsed); err != nil {
+		t.Fatalf("result json %s: %v", res.JSON, err)
+	}
+	if parsed.Severity != "warning" || parsed.Probability != 0.81 {
+		t.Fatalf("parsed = %+v", parsed)
+	}
+	if res.Model != "models/gemini-decision-1" {
+		t.Fatalf("result model = %q", res.Model)
+	}
+}
+
+func TestDecisionsUnavailableOnVertex(t *testing.T) {
+	c := &Client{auth: AuthADC, sdk: &genai.Client{}, decisionsErr: fmt.Errorf("decisions API is not available on Vertex AI; gemini-decision-1 requires the Gemini Developer API (v1beta)")}
+	if c.BackendName() != "Vertex AI" {
+		t.Fatalf("backend = %q", c.BackendName())
+	}
+	if err := c.DecisionsAvailable(); err == nil || !strings.Contains(err.Error(), "Vertex AI") {
+		t.Fatalf("DecisionsAvailable: %v", err)
+	}
+	if _, err := c.Decide(context.Background(), "sys", "prompt", nil); err == nil || !strings.Contains(err.Error(), "Vertex AI") {
+		t.Fatalf("Decide should refuse Vertex without generateContent: %v", err)
+	}
+}
+
+func TestDecisionModelName(t *testing.T) {
+	if got := decisionModelName("gemini-decision-1"); got != "models/gemini-decision-1" {
+		t.Fatalf("got %q", got)
+	}
+	if got := decisionModelName("models/gemini-decision-1"); got != "models/gemini-decision-1" {
+		t.Fatalf("got %q", got)
 	}
 }

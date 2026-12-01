@@ -84,7 +84,8 @@ SIGINT and SIGTERM stop the informer cleanly after the cache has synced.
 | `--gemini-timeout` | `30s` | Timeout per Gemini request |
 | `--mcp-server` | (none) | Repeatable upstream MCP server: `name=url` (Streamable HTTP) or `name=cmd:command args` (stdio). An HTTP URL with an empty path gets `/mcp` appended |
 | `--mcp-header` | (none) | Repeatable HTTP header for an upstream server: `name:Key=Value`. A bearer token can also come from `MCP_<NAME>_TOKEN` |
-| `--mcp-listen` | (disabled) | Listen address for alwayson's MCP server (Streamable HTTP at `/mcp`), e.g. `:8090` |
+| `--mcp-listen` | (disabled) | Listen address for alwayson's MCP server (Streamable HTTP at `/mcp`), e.g. `:8090`. Port `8090` may already be taken (for example by `llama-server`) |
+| `--events-buffer` | `1000` | Number of recent Warning events kept for the `get_events` MCP tool. Repeats that share the controller dedup key collapse into one entry |
 | `--xray-server` | `xray` | Name of the `--mcp-server` that exposes x-ray tools. Must match a `--mcp-server` name for the ingest pipeline to run |
 | `--xray-map` | (empty) | x-ray graph map passed as `search_graph.map` (and `search_graph_docs.map`) when set, e.g. `trial-triage-services`. Empty omits `map`. `get_graph_node` is not given `map`; the `qn` already starts with the map name. Use this for service details (blast radius, links) |
 | `--xray-memory-map` | `session` | x-ray map used to look up saved history before `remember` (`search_graph.map`). `recall` does not send `map` (it always reads session). Service searches still use `--xray-map` |
@@ -95,6 +96,25 @@ SIGINT and SIGTERM stop the informer cleanly after the cache has synced.
 | `--decision-timeout` | `20s` | Timeout for a decision-model call |
 | `--qps` | `50` | API server QPS |
 | `--burst` | `100` | API server burst |
+| `--reflection` | `true` | Run the reflection loop (active only with `--gemini` and the x-ray pipeline). `--reflection=false` disables it entirely |
+| `--reflection-model` | `gemini-3.8-flash` | Reflection model (`Models.GenerateContent` with function calling; API key or Vertex, same as `--gemini-auth`) |
+| `--reflection-interval` | `3h` | Scheduled pass for workspaces that need review (open issues, resource pressure, or an out-of-date summary) |
+| `--reflection-check-interval` | `10m` | Change check over the current state; a change can start an early pass |
+| `--reflection-min-early-gap` | `30m` | Minimum time between early passes per workspace (and since the last pass) |
+| `--reflection-stale-after` | `6h` | A summary older than this is out of date and needs review |
+| `--reflection-timeout` | `5m` | Timeout for one whole pass |
+| `--reflection-call-timeout` | `2m` | Timeout for one model turn, bounded by the time left in the pass; 429/503/504/DEADLINE_EXCEEDED retried once if time remains. Separate from `--gemini-timeout` (30s, decision model) |
+| `--reflection-max-memory-writes` | `3` | Memory adds/replaces per pass, 1–3 (3 is a hard cap in code) |
+| `--reflection-max-messages` | `3` | Team messages per pass after grouping by cause |
+| `--reflection-issue-actions` | `false` | Allow open / close / merge / update of issues |
+| `--reflection-rules` | `false` | Allow temporary rules that suppress or downgrade matching events; wired into the pipeline only when on |
+| `--reflection-dry-run` | `false` | Log issue actions and rules without applying them |
+| `--reflection-rule-max-ttl` | `6h` | Maximum lifetime of a rule |
+| `--reflection-prompt-key` | `reflection-system-prompt` | System prompt note in `--xray-memory-map`: `type=prompt`, `memory_key=prompt:<key>` |
+| `--reflection-prompt-qn` | (empty) | Exact qn of the prompt note (`get_graph_node`); overrides the key |
+| `--reflection-prompt-ttl` | `5m` | Prompt cache lifetime before it is reloaded from x-ray |
+| `--reflection-prompt-seed` | (empty) | Local file seeded into x-ray once, only if the prompt is missing (e.g. `docs/reflection-system-prompt.md`) |
+| `--reflection-predictions` | `xray` | `xray` (read `type=prediction` notes from the memory map) or `none` |
 
 ## Event log levels
 
@@ -157,7 +177,7 @@ New issues only go to `gemini-decision-1` via `internal/gemini.Decide`, when `--
 - The verdict is **clamped** to at most one step from the starting severity (`info` + model `critical` becomes `warning`).
 - If decisions are off, Gemini is disabled, the call fails, or it exceeds `--decision-timeout` (default 20s), the starting severity stays.
 - A severity change is recorded on the issue and remembered to x-ray.
-- **Critical** issues are announced immediately (error log with `announce=true`, plus an announcement note in x-ray). Other issues go to a reflection queue (a stub that holds and logs them; the main-LLM reflection loop comes later).
+- **Critical** issues are announced immediately (warn log with `announce=true`, plus an announcement note in x-ray). Other issues are reviewed by the reflection loop.
 
 ```bash
 ./bin/alwayson \
@@ -168,6 +188,47 @@ New issues only go to `gemini-decision-1` via `internal/gemini.Decide`, when `--
 ```
 
 `--xray-server` must match the `--mcp-server` name if you used something other than `xray`.
+
+### Reflection loop
+
+The reflection loop decides what the platform should remember. It runs per workspace (the configured `--workspace` plus any workspace with open issues) when `--reflection` (default on), `--gemini` and the x-ray pipeline are all on. It never touches the decision model; `gemini-decision-1` stays on the Decisions API.
+
+**When it runs**
+
+- Every `--reflection-check-interval` (10m; first check 1m after start) it builds a cheap snapshot: open issues (id, severity, log2 bucket of the event count), resource-pressure Warning reasons in the last hour (`OOMKilling`, `Evicted`, `FailedScheduling`, `Node*Pressure`, …), and prediction ids, hashed into a fingerprint.
+- A **scheduled** pass runs when `--reflection-interval` (3h) has passed since the last pass and the workspace needs review: open issues, resource pressure, or a summary that is missing or older than `--reflection-stale-after` (6h).
+- An **early** pass runs when the fingerprint changed, with at least `--reflection-min-early-gap` (30m) since the last early pass and since the last pass of any kind. Passes for one workspace never overlap.
+
+**What a pass does**
+
+1. Loads the system prompt from x-ray memory (see below). If it is missing the pass fails with a clear error log and **no model call**.
+2. Calls `--reflection-model` with function calling. The model can use the agent's in-process tools (the same handlers as the MCP tools `get_issues`, `get_events`, `get_services`, `get_health`, `get_dependencies`, with `get_issues` scoped to the workspace), x-ray reads (`recall_memory`, `search_memory`, `list_reflection_memory`), `get_predictions` and `get_rules`. It finishes with `submit_reflection` (structured output). Tool calls are capped (16 per pass, 10 model turns). `forget` and `update_code_graph` are never exposed.
+3. Validates and applies the result:
+   - **Health summary** (required): one or two sentences. A missing summary is rejected and the model is asked to fix it (up to two repairs); otherwise the pass fails and nothing is written. Longer summaries are cut to two sentences. The latest summary per workspace is kept in memory, exposed by the `get_health` MCP tool, and remembered as `type=health`, `memory_key=health`.
+   - **Memory updates**: `add` / `replace` of `fact`, `pattern`, `theory` or `question` items, at most 3 per pass (enforced in code), plus `expire` / `reject` of current items (at most 5). Items are `type=reflection` notes with `memory_key=reflection:<key>`, `memory_kind`, `status`, `verified`, `check_status`. Very short statements and statements that repeat a raw event message are dropped as noise. Writes use the same lookup-before-save dedup as issues and events: unchanged items are not saved, and an older note is forgotten only after the new note is saved. Expire / reject / supersede save a short-lived tombstone (`status=expired|rejected|superseded`, ttl 1d) through that same path, so the loop never calls `forget` directly.
+   - **Claim checks**: an item can carry `check` = `{source: issues|events|services, args_json: <filter args>, expect: exists|absent|count_gte|count_lte, value}`. The check runs against live internal state with the same tool handlers. `verified=true` only when it passes; otherwise `verified=false` (`check_status` is `none`, `failed` or `error`), and a `fact` whose check fails is stored as a `theory`.
+   - **Team messages**: optional; staying quiet is the normal answer. Messages with the same cause are merged (bodies joined, highest severity, issue ids limited to this workspace), capped at `--reflection-max-messages`, and skipped if their key (workspace + cause + issue ids) was already announced (in-process set plus `memory_key=announce:<key>` notes). They go through the existing announcer: warn log with `announce=true kind=team_message`, plus an announcement note.
+   - **Risk assessment**: for predicted problems, impact `none|low|medium|high|critical` and the business impact. A risk is `confirmed` only when it names an open issue in the same workspace; a prediction alone never confirms an issue.
+4. Optional actions, **off by default**:
+   - `--reflection-issue-actions`: `open` (service must be known; never critical), `close`, `merge` (same service, both open) and `update` (severity, clamped one step). Every target must exist, belong to the workspace and be open; a reason is required; at most 3 per pass; every action is logged. Without this flag the agent never closes issues.
+   - `--reflection-rules`: temporary rules (`suppress` skips ingest, `downgrade` remembers the event but never opens an issue) with at least one match field (`reason`, `namespace`, `kind`, `name_prefix`, `service`, `message_contains`), a reason, and a TTL capped by `--reflection-rule-max-ttl`; at most 2 per pass and 20 active. The analyzer consults rules only when this flag is on; matched events get outcome `suppressed:<rule-id>` in `get_events`.
+   - `--reflection-dry-run` logs both without applying them.
+
+**Predictions.** The agent has no predictor of its own. `--reflection-predictions=xray` (default) reads `type=prediction` notes other flows wrote to the memory map (attrs `workspace`, `service`, `likelihood`, `horizon`, `prediction_id`); `none` disables them. Other sources can implement `reflection.PredictionSource`.
+
+**System prompt in x-ray memory.** The prompt is not compiled in. It is a Memory note in `--xray-memory-map` (default `session`) with `type=prompt`, `workspace=global`, `memory_key=prompt:<--reflection-prompt-key>` (default `prompt:reflection-system-prompt`), or any note named by `--reflection-prompt-qn`. It is read at the start of each pass and cached for `--reflection-prompt-ttl` (5m); if x-ray is briefly unavailable the cached copy is used. The agent appends a short output contract (call `submit_reflection`, the caps) that matches what the code enforces. To create it, either `remember` it yourself or seed it once from the example in the repo:
+
+```bash
+./bin/alwayson \
+  --mcp-server=xray=http://127.0.0.1:8084/mcp \
+  --xray-map=trial-triage-services \
+  --gemini \
+  --reflection-prompt-seed=docs/reflection-system-prompt.md
+```
+
+Seeding only happens when the prompt is missing, so later edits in x-ray are never overwritten. To change the prompt, update the note in x-ray (the dedup replaces the old note); the next pass after the cache TTL picks it up.
+
+Reflection logs use `component=reflection`: `reflection pass starting` / `done` (summary, counts, tool calls, duration), every memory write, retire, message, action and rule, and `reflection pass failed` at error with the reason.
 
 ### Logging
 
@@ -183,14 +244,61 @@ internal/config/       flag definitions
 internal/kube/         kubeconfig + client construction
 internal/logger/       zerolog setup
 internal/controller/   SharedInformerFactory + Event handlers
-internal/analyzer/     EventAnalyzer ingest + decision loop
+internal/analyzer/     EventAnalyzer ingest + decision loop, announcer, rule gate
+internal/reflection/   reflection loop (schedule, Gemini tool loop, memory/messages/risks/actions)
+internal/rules/        temporary event rules created by reflection
 internal/issue/        in-memory issue store and severity clamp
 internal/xray/         x-ray MCP tool client (search, remember, recall)
 internal/gemini/       optional Gemini client (decision model)
 internal/mcp/client/   upstream MCP client manager
-internal/mcp/server/   alwayson MCP server (get_version)
+internal/mcp/server/   alwayson MCP server (get_version, get_issues, get_events, get_services, get_health, get_dependencies, get_usage) and in-process tools
+internal/usage/        per-model usage caps, persisted to x-ray memory
+docs/                  reflection-system-prompt.md (seed/example for the prompt kept in x-ray)
+internal/observe/      in-memory event buffer and service cache for those tools
 internal/version/      build version, set via -ldflags
 ```
+
+## Web UI
+
+With `--mcp-listen` set, the same listener serves a read-only web UI at `/` (`--ui`, on by default); `/mcp` is unchanged. Plain JavaScript ES modules, no build step and no framework, embedded in the binary from `internal/ui/static/` (conventions: `docs/ui-conventions.md`).
+
+- **Graph**: services from the x-ray service cache and issues; colour is the highest open-issue severity, size is tier, arrows point to dependencies. Click a node for its issues and last-24h events.
+- **Events / Issues**: filterable tables; query params are the `get_events` / `get_issues` arguments.
+- **Health**: latest reflection summary and risks (`get_health`).
+- **Chat**: `POST /api/chat`, streamed as SSE, on `--chat-model` (Gemini 3 Flash) with read-only tools only: `get_issues`, `get_events`, `get_services`, `get_health`, `get_dependencies`, `get_usage`, `recall_memory`, `search_memory`.
+- **Voice**: WebSocket `/api/voice` proxied to Gemini Live (`--voice-model`, default `--gemini-live-model`), same read-only tools; the key never reaches the browser.
+- **Usage**: per-model cards of requests, tokens, voice time and estimated cost against the configured caps, with reset times and a component breakdown. Auto-refreshes.
+
+JSON endpoints: `/api/config`, `/api/issues`, `/api/events`, `/api/services`, `/api/health`, `/api/graph`, `/api/usage`, `/api/dependencies`.
+
+The chat/voice system prompt is an x-ray memory note `type=prompt`, `workspace=global`, `memory_key=prompt:chat-system-prompt` in `--xray-memory-map`; seed it once with `--chat-prompt-seed=docs/chat-system-prompt.md`. Without it a short built-in prompt is used.
+
+| Flag | Default | |
+|---|---|---|
+| `--ui` | `true` | Serve the UI on `--mcp-listen` |
+| `--chat-model` | `gemini-3-flash-preview` | Chat model |
+| `--chat-timeout` | `2m` | Per model turn; a chat request gets 2x |
+| `--chat-prompt-key` | `chat-system-prompt` | Prompt name in x-ray memory |
+| `--chat-prompt-seed` | | File to seed the prompt once |
+| `--voice-model` | (`--gemini-live-model`) | Live model for voice |
+| `--model-limit` | conservative defaults | Repeatable cap: `name=rpm:10,tpm:200000,rph:200,tph:1000000,rpd:500,tpd:2000000,vpd:30,cpd:2`. `0` is unlimited. `default` or `*` changes the built-in defaults (rpm 20, rph 200, rpd 500, tpm 200000, tph 1e6, tpd 2e6, vpd 30 min). |
+| `--model-price` | built-in estimates | Repeatable estimate rates: `name=in:0.15,out:0.60,think:0.60,audio_min:0.01` (USD per 1M tokens / per voice minute). Not billed amounts. |
+| `--daily-cost-limit` | `0` | Estimated USD cap across all models per calendar day. `0` is unlimited. Clearly an estimate. |
+| `--usage-flush-interval` | `1m` | Write dirty usage buckets to x-ray memory this often, and once on shutdown. Not on every call. |
+| `--usage-ttl` | `35d` | TTL of usage notes in `--xray-memory-map`. |
+
+Daily and hourly usage is stored in `--xray-memory-map` as notes with `type=usage`, `workspace=<ws>`, `memory_key=usage:<model>:<yyyy-mm-dd>`. Today's buckets are loaded at startup so daily caps survive a restart. Minute windows stay in memory and reset on restart. If x-ray is unavailable, counting continues in memory and the next flush retries.
+
+When a cap is hit the call is blocked before it reaches Gemini: reflection skips that pass, chat and voice show `model cap reached, resets at <time>`, and the decision model keeps the starting severity.
+
+
+```sh
+./bin/alwayson --gemini --mcp-listen :8091 --mcp-server=xray=http://127.0.0.1:8084 \
+  --xray-map=trial-triage-services --chat-prompt-seed=docs/chat-system-prompt.md
+open http://127.0.0.1:8091/
+```
+
+Voice needs microphone permission, which browsers grant on `localhost`/`127.0.0.1` or https.
 
 ## Docker
 
@@ -219,7 +327,7 @@ Default model IDs (all valid, not substituted):
 
 | Flag | Default | Role |
 | --- | --- | --- |
-| `--gemini-decision-model` | `gemini-decision-1` | Decisions API: calibrated yes/no, choice, and score answers over shared input. Available on the Gemini Developer API (`v1beta`) only, not Vertex AI. `Decide` also offers GenerateContent with JSON structured output on this model ID. |
+| `--gemini-decision-model` | `gemini-decision-1` | Decisions API (`POST /v1beta/decisions`): a calibrated choice of info, warning, or critical. Available on the Gemini Developer API (`v1beta`) only, not Vertex AI. This model is never sent to generateContent. If Gemini is on Vertex (ADC), decisions are disabled at startup and the starting severity is kept. |
 | `--gemini-fast-model` | `gemini-3.5-flash-lite` | Cheap, high-throughput `GenerateContent` for Summarize/Classify. |
 | `--gemini-live-model` | `gemini-3.8-live` | Default Live API model for low-latency bidirectional sessions (`client.Live.Connect`). Closest sibling: `gemini-3.8-live-extended-thinking`. |
 
@@ -258,21 +366,60 @@ Tool argument names for x-ray were taken from [`triageagent-dev/x-ray`](https://
 
 ### Provide an MCP server
 
-`--mcp-listen` (empty by default, meaning off) serves Streamable HTTP at `/mcp` with a single tool, `get_version`. The tool returns build metadata (`version`, `commit`, `buildDate`, `goVersion`) plus the kube context and API server URL when they are known. `make build` injects version, commit, and build date via `-ldflags`; a plain `go build` leaves them as `dev` / `unknown`.
+`--mcp-listen` (empty by default, meaning off) serves Streamable HTTP at `/mcp` with five read-only tools. The HTTP server binds its port and serves in the background, so the informer and x-ray pipeline still start. It shuts down when the controller context is cancelled (SIGINT/SIGTERM). `make build` injects version, commit, and build date via `-ldflags`; a plain `go build` leaves them as `dev` / `unknown`.
 
-The HTTP server shuts down when the controller context is cancelled (SIGINT/SIGTERM).
+- `get_version` — build metadata (`version`, `commit`, `buildDate`, `goVersion`) plus the kube context and API server URL when they are known.
+- `get_health` — the latest reflection record per workspace (`summary`, `at`, `trigger`, `model`, `risks`, memory/message/action counts, `last_error`). Args: `workspace` (exact or list), `limit`. Empty list with a note when reflection is off.
+- `get_issues`, `get_events`, and `get_services` share a composable list-filter model (AND across fields, OR within a list). Exact lookups still win and ignore list filters: `issue_id`; `event_name` or `uid`, or `involved_namespace` + `involved_kind` + `involved_name`; service `name` or `qn` (a service name/qn lookup always loads the full x-ray node so `upstream`, `downstream`, `dependents` and `blast_radius` are populated). `get_services` includes those fields by default. `get_dependencies` walks the graph from a service (`direction` up/down/both, `depth` 1-3). A miss returns an empty list with a note. Invalid arguments return a tool error. `get_issues` defaults to `status=open`. The agent opens issues but does not close them; `closed` is set by another flow. Issues and events join the service cache so `tier`, `team`, `domain`, and blast-radius filters work.
+
+| Arg | Tools | Meaning |
+| --- | --- | --- |
+| `status` | issues | `open`, `closed`, or `any` (list = OR). Default `open` |
+| `service`, `team`, `domain` | all three | Exact name, or a list (OR) |
+| `tier`, `min_tier`, `max_tier` | all three | Exact tier(s) and/or an inclusive numeric range |
+| `severity`, `min_severity` | issues | Exact list and/or a minimum (`info`, `warning`, `critical`) |
+| `namespace`, `reason`, `kind`, `outcome` | events | Exact list filters (`kind` is the involved kind) |
+| `since`, `until` | all three | RFC3339 or a relative duration (`15m`, `24h`, `7d`) meaning now minus that duration |
+| `date`, `tz` | all three | `date` is a `YYYY-MM-DD` day in `tz` (default: the controller's local zone); intersected with `since`/`until` when both are set |
+| `time_field` | all three | Issues: `opened`, `last_seen` (default), `closed`. Events: `first_seen`, `last_seen` (default). Services: `last_looked_up` |
+| `min_blast_radius`, `max_blast_radius` | issues, services, events | Inclusive range from cached service info (never sent to the decision model). Unknown blast is excluded |
+| `has_open_issues` | services | `true` or `false` |
+| `sort` | all three | `field:order`, comma-separated, e.g. `last_seen:desc` or `severity:desc,count:desc` |
+| `limit`, `offset` | all three | `limit` default 50, max 1000. The response includes `total` and `next_offset` |
+| `fields` | all three | Optional projection: only these field names are returned |
+| `refresh`, `query`, `order` | services | Live x-ray search (`query` default `services`). `order` is the search_graph order; `sort` still applies locally |
+
+Default sorts: issues `severity:desc,last_seen:desc`; events `last_seen:desc`; services `last_looked_up:desc`. If a source is not wired, that tool returns an empty list and a note, not an error.
+
+```bash
+# open issues for one service, minimum warning, newest first
+{"service":"frontend","min_severity":"warning","sort":"last_seen:desc","limit":20}
+
+# closed issues on a calendar day (London)
+{"status":"closed","date":"2026-12-01","tz":"Europe/London"}
+
+# events for a tier-1 service in the last 15 minutes
+{"tier":1,"since":"15m"}
+
+# page through services with a high blast radius and an open issue
+{"min_blast_radius":0.5,"has_open_issues":true,"sort":"blast_radius:desc","limit":10,"offset":0}
+
+# exact issue, only a few fields
+{"issue_id":"iss-1","fields":["issue_id","severity","status","last_seen"]}
+```
 
 ```bash
 # still needs a kubeconfig to start the controller
-./bin/alwayson --mcp-listen=:8090 --skip-info
+# :8090 may already be taken; use another port if needed
+./bin/alwayson --mcp-listen=:8091 --skip-info
 ```
 
 Inspect it with the MCP inspector, or a JSON-RPC initialize POST (the server is stateless, so a bare `tools/call` also works after initialize):
 
 ```bash
-npx @modelcontextprotocol/inspector http://127.0.0.1:8090/mcp
+npx @modelcontextprotocol/inspector http://127.0.0.1:8091/mcp
 
-curl -sS -X POST http://127.0.0.1:8090/mcp \
+curl -sS -X POST http://127.0.0.1:8091/mcp \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'

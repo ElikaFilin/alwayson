@@ -9,7 +9,10 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
+	"github.com/triageagent-dev/alwayson/internal/usage"
 	"google.golang.org/genai"
+	"google.golang.org/genai/interactions/models/decisions"
+	"google.golang.org/genai/interactions/models/operations"
 )
 
 // ErrDisabled is returned when methods are called on a nil or unconfigured client.
@@ -18,11 +21,14 @@ var ErrDisabled = errors.New("gemini client is disabled")
 // Client is a thin wrapper around google.golang.org/genai for the three
 // model roles used by alwayson.
 type Client struct {
-	sdk    *genai.Client
-	cfg    Config
-	log    zerolog.Logger
-	auth   string
-	models Models
+	sdk          *genai.Client
+	cfg          Config
+	log          zerolog.Logger
+	auth         string
+	models       Models
+	decisionsErr error // set at New when the Decisions API cannot be used
+	// Tracker, if set, enforces per-model usage caps and records tokens.
+	Tracker *usage.Tracker
 }
 
 // Models is the resolved set of model IDs.
@@ -45,6 +51,7 @@ type Result struct {
 type Usage struct {
 	PromptTokens    int32
 	CandidateTokens int32
+	ThoughtsTokens  int32
 	TotalTokens     int32
 }
 
@@ -82,9 +89,7 @@ func New(ctx context.Context, cfg Config, log zerolog.Logger) (*Client, error) {
 		evt = evt.Str("project", resolved.Project).Str("location", resolved.Location)
 	}
 	evt.Msg("gemini client ready")
-	if resolved.Auth == AuthADC && strings.HasPrefix(c.models.Decision, "gemini-decision-") {
-		c.log.Warn().Msg("gemini-decision-1 is documented as Gemini Developer API (v1beta) only, not Vertex AI")
-	}
+	c.decisionsErr = c.checkDecisions()
 	return c, nil
 }
 
@@ -127,29 +132,166 @@ func (c *Client) withTimeout(ctx context.Context) (context.Context, context.Canc
 	return context.WithTimeout(ctx, d)
 }
 
-// Decide asks the decision model to return structured JSON for prompt,
-// with an optional system instruction and optional response schema.
-//
-// Officially, gemini-decision-1 is the Decisions API (client.Decisions.Create
-// on v1beta), which returns calibrated probabilities for typed questions
-// (noul / choice / score) rather than generated text. This method uses
-// GenerateContent with ResponseMIMEType application/json so callers can
-// request a JSON object. Use SDK().Decisions for the native Decisions API.
-func (c *Client) Decide(ctx context.Context, system, prompt string, schema *genai.Schema) (*Result, error) {
+// BackendName is a log-friendly name for the active genai backend.
+func (c *Client) BackendName() string {
+	if c == nil {
+		return ""
+	}
+	if c.auth == AuthADC {
+		return "Vertex AI"
+	}
+	return "Gemini Developer API"
+}
+
+// DecisionsAvailable reports whether gemini-decision-1 can be called through
+// the Decisions API on the active backend. It does not make a network call.
+// Vertex AI is not supported; the model requires the Gemini Developer API on v1beta.
+func (c *Client) DecisionsAvailable() error {
 	if err := c.enabled(); err != nil {
+		return err
+	}
+	if c.decisionsErr != nil {
+		return c.decisionsErr
+	}
+	return nil
+}
+
+func (c *Client) checkDecisions() error {
+	if c == nil || c.sdk == nil {
+		return ErrDisabled
+	}
+	if c.sdk.Decisions == nil {
+		return fmt.Errorf("decisions API client is not configured")
+	}
+	backend := c.sdk.ClientConfig().Backend
+	if c.auth == AuthADC || backend == genai.BackendVertexAI {
+		return fmt.Errorf("decisions API is not available on Vertex AI; gemini-decision-1 requires the Gemini Developer API (v1beta)")
+	}
+	return nil
+}
+
+// Decide asks the decision model to score a prompt through the Decisions API
+// (client.Decisions.Create, POST /{api_version}/decisions on v1beta).
+// gemini-decision-1 is a decision model and is never sent to generateContent.
+// The optional schema is ignored; the Decisions API returns a calibrated
+// choice (info, warning, or critical) and a confidence, which this method
+// maps onto the same JSON object the analyzer already expects.
+func (c *Client) Decide(ctx context.Context, system, prompt string, _ *genai.Schema) (*Result, error) {
+	if err := c.enabled(); err != nil {
+		return nil, err
+	}
+	if err := c.DecisionsAvailable(); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(prompt) == "" {
 		return nil, fmt.Errorf("decide: prompt is required")
 	}
-	cfg := &genai.GenerateContentConfig{ResponseMIMEType: "application/json"}
-	if strings.TrimSpace(system) != "" {
-		cfg.SystemInstruction = &genai.Content{Parts: []*genai.Part{{Text: system}}}
+	if strings.TrimSpace(system) == "" {
+		system = "Score operational issues as info, warning, or critical based on the impact on users and the business."
 	}
-	if schema != nil {
-		cfg.ResponseSchema = schema
+	model := decisionModelName(c.models.Decision)
+	if err := c.checkUsage(c.models.Decision, usage.ComponentDecision); err != nil {
+		return nil, err
 	}
-	return c.generate(ctx, c.models.Decision, prompt, cfg, true)
+	req := operations.CreateDecisionRequest{
+		Body: decisions.CreateDecisionRequest{
+			Input: decisions.NewInput(prompt),
+			Model: model,
+			Questions: map[string]decisions.Question{
+				"severity": decisions.NewQuestion(decisions.ChoiceQuestion{
+					Criteria: map[string]string{
+						"info":     "No material user or business impact; informational only.",
+						"warning":  "Degraded service or limited user impact that needs attention.",
+						"critical": "Severe user or business impact; immediate attention required.",
+					},
+					Instructions: decisions.NewChoiceQuestionInstructions(system),
+				}),
+			},
+		},
+	}
+
+	ctx, cancel := c.withTimeout(ctx)
+	defer cancel()
+	start := time.Now()
+	resp, err := c.sdk.Decisions.Create(ctx, req)
+	latency := time.Since(start)
+	if err != nil {
+		c.recordUsage(c.models.Decision, usage.ComponentDecision, Usage{}, latency, err)
+		c.log.Warn().Str("method", "decisions").Str("model", model).Dur("latency", latency).Err(err).Msg("decisions failed")
+		return nil, err
+	}
+	out, err := resultFromDecision(model, resp)
+	if err != nil {
+		c.recordUsage(c.models.Decision, usage.ComponentDecision, Usage{}, latency, err)
+		c.log.Warn().Str("method", "decisions").Str("model", model).Dur("latency", latency).Err(err).Msg("decisions failed")
+		return nil, err
+	}
+	c.recordUsage(c.models.Decision, usage.ComponentDecision, out.Usage, latency, nil)
+	c.log.Debug().
+		Str("method", "decisions").
+		Str("model", model).
+		Dur("latency", latency).
+		Int32("promptTokens", out.Usage.PromptTokens).
+		Int32("totalTokens", out.Usage.TotalTokens).
+		Msg("decisions")
+	return out, nil
+}
+
+func decisionModelName(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		id = "gemini-decision-1"
+	}
+	if strings.HasPrefix(id, "models/") {
+		return id
+	}
+	return "models/" + id
+}
+
+func resultFromDecision(model string, resp *operations.CreateDecisionResponse) (*Result, error) {
+	if resp == nil || resp.CreateDecisionResponse == nil {
+		return nil, fmt.Errorf("decide: empty decisions response")
+	}
+	ans, ok := resp.CreateDecisionResponse.Answers["severity"]
+	if !ok || ans.ChoiceAnswer == nil {
+		return nil, fmt.Errorf("decide: response missing a choice answer for question %q", "severity")
+	}
+	ch := ans.ChoiceAnswer
+	choice := strings.TrimSpace(ch.Choice)
+	if choice == "" {
+		return nil, fmt.Errorf("decide: empty choice")
+	}
+	prob := ch.Confidence
+	if ch.Probabilities != nil {
+		if p, ok := ch.Probabilities[choice]; ok {
+			prob = p
+		}
+	}
+	payload, err := json.Marshal(struct {
+		Severity    string  `json:"severity"`
+		Reason      string  `json:"reason"`
+		Probability float64 `json:"probability"`
+	}{
+		Severity:    choice,
+		Reason:      "decision model selected " + choice,
+		Probability: prob,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := &Result{Model: model, Text: string(payload), JSON: payload}
+	if u := resp.CreateDecisionResponse.Usage; u != nil {
+		if u.TotalTokens != nil {
+			out.Usage.TotalTokens = int32(*u.TotalTokens)
+		}
+		if u.TotalInputTokens != nil {
+			out.Usage.PromptTokens = int32(*u.TotalInputTokens)
+		}
+		if u.TotalOutputTokens != nil {
+			out.Usage.CandidateTokens = int32(*u.TotalOutputTokens)
+		}
+	}
+	return out, nil
 }
 
 // Summarize uses the fast model (gemini-3.5-flash-lite) to summarize text.
@@ -161,7 +303,7 @@ func (c *Client) Summarize(ctx context.Context, text string) (*Result, error) {
 		return nil, fmt.Errorf("summarize: text is required")
 	}
 	prompt := "Summarize the following text concisely.\n\n" + text
-	return c.generate(ctx, c.models.Fast, prompt, nil, false)
+	return c.generate(ctx, c.models.Fast, usage.ComponentSummarize, prompt, nil, false)
 }
 
 // Classify uses the fast model to label text as structured JSON
@@ -188,16 +330,20 @@ func (c *Client) Classify(ctx context.Context, text string) (*Result, error) {
 			Text: "Classify the input. Reply only with JSON object fields label and reason.",
 		}}},
 	}
-	return c.generate(ctx, c.models.Fast, text, cfg, true)
+	return c.generate(ctx, c.models.Fast, usage.ComponentClassify, text, cfg, true)
 }
 
-func (c *Client) generate(ctx context.Context, model, prompt string, cfg *genai.GenerateContentConfig, expectJSON bool) (*Result, error) {
+func (c *Client) generate(ctx context.Context, model, component, prompt string, cfg *genai.GenerateContentConfig, expectJSON bool) (*Result, error) {
+	if err := c.checkUsage(model, component); err != nil {
+		return nil, err
+	}
 	ctx, cancel := c.withTimeout(ctx)
 	defer cancel()
 	start := time.Now()
 	resp, err := c.sdk.Models.GenerateContent(ctx, model, genai.Text(prompt), cfg)
 	latency := time.Since(start)
 	if err != nil {
+		c.recordUsage(model, component, Usage{}, latency, err)
 		c.log.Debug().Str("model", model).Dur("latency", latency).Err(err).Msg("generateContent failed")
 		return nil, err
 	}
@@ -205,6 +351,7 @@ func (c *Client) generate(ctx context.Context, model, prompt string, cfg *genai.
 	if expectJSON && out.Text != "" {
 		out.JSON = json.RawMessage(out.Text)
 	}
+	c.recordUsage(model, component, out.Usage, latency, nil)
 	c.log.Debug().
 		Str("model", model).
 		Dur("latency", latency).
@@ -223,6 +370,7 @@ func usageFrom(resp *genai.GenerateContentResponse) Usage {
 	return Usage{
 		PromptTokens:    u.PromptTokenCount,
 		CandidateTokens: u.CandidatesTokenCount,
+		ThoughtsTokens:  u.ThoughtsTokenCount,
 		TotalTokens:     u.TotalTokenCount,
 	}
 }
@@ -230,24 +378,40 @@ func usageFrom(resp *genai.GenerateContentResponse) Usage {
 // ConnectLive opens a bidirectional Live API session on the live model.
 // The underlying client must use API version v1beta (set in Resolve).
 func (c *Client) ConnectLive(ctx context.Context, cfg *genai.LiveConnectConfig) (*LiveSession, error) {
+	return c.ConnectLiveModel(ctx, "", cfg)
+}
+
+// ConnectLiveModel opens a Live API session on model (empty means the
+// configured live model, default gemini-3.8-live).
+func (c *Client) ConnectLiveModel(ctx context.Context, model string, cfg *genai.LiveConnectConfig) (*LiveSession, error) {
 	if err := c.enabled(); err != nil {
 		return nil, err
 	}
-	start := time.Now()
-	sess, err := c.sdk.Live.Connect(ctx, c.models.Live, cfg)
-	if err != nil {
-		c.log.Debug().Str("model", c.models.Live).Dur("latency", time.Since(start)).Err(err).Msg("live connect failed")
+	if strings.TrimSpace(model) == "" {
+		model = c.models.Live
+	}
+	if err := c.checkVoice(model, 0); err != nil {
 		return nil, err
 	}
-	c.log.Debug().Str("model", c.models.Live).Dur("latency", time.Since(start)).Msg("live connected")
-	return &LiveSession{inner: sess, log: c.log, model: c.models.Live}, nil
+	start := time.Now()
+	sess, err := c.sdk.Live.Connect(ctx, model, cfg)
+	if err != nil {
+		c.recordUsage(model, usage.ComponentVoice, Usage{}, time.Since(start), err)
+		c.log.Debug().Str("model", model).Dur("latency", time.Since(start)).Err(err).Msg("live connect failed")
+		return nil, err
+	}
+	c.recordUsage(model, usage.ComponentVoice, Usage{}, time.Since(start), nil)
+	c.log.Debug().Str("model", model).Dur("latency", time.Since(start)).Msg("live connected")
+	return &LiveSession{inner: sess, log: c.log, model: model, client: c, started: start}, nil
 }
 
 // LiveSession is a bidirectional Live API connection.
 type LiveSession struct {
-	inner *genai.Session
-	log   zerolog.Logger
-	model string
+	inner   *genai.Session
+	log     zerolog.Logger
+	model   string
+	client  *Client
+	started time.Time
 }
 
 // SendText sends a complete user turn.
@@ -262,6 +426,46 @@ func (s *LiveSession) SendText(text string) error {
 	})
 }
 
+// SendAudio streams one chunk of 16-bit little-endian PCM at 16 kHz.
+func (s *LiveSession) SendAudio(pcm []byte) error {
+	if s == nil || s.inner == nil {
+		return ErrDisabled
+	}
+	return s.inner.SendRealtimeInput(genai.LiveRealtimeInput{Audio: &genai.Blob{MIMEType: "audio/pcm;rate=16000", Data: pcm}})
+}
+
+// SendAudioEnd tells the model the audio stream paused (mic off).
+func (s *LiveSession) SendAudioEnd() error {
+	if s == nil || s.inner == nil {
+		return ErrDisabled
+	}
+	return s.inner.SendRealtimeInput(genai.LiveRealtimeInput{AudioStreamEnd: true})
+}
+
+// SendRealtimeText sends typed text as realtime input.
+func (s *LiveSession) SendRealtimeText(text string) error {
+	if s == nil || s.inner == nil {
+		return ErrDisabled
+	}
+	return s.inner.SendRealtimeInput(genai.LiveRealtimeInput{Text: text})
+}
+
+// SendToolResponse answers tool calls from the model.
+func (s *LiveSession) SendToolResponse(resps []*genai.FunctionResponse) error {
+	if s == nil || s.inner == nil {
+		return ErrDisabled
+	}
+	return s.inner.SendToolResponse(genai.LiveToolResponseInput{FunctionResponses: resps})
+}
+
+// Model returns the live model ID of the session.
+func (s *LiveSession) Model() string {
+	if s == nil {
+		return ""
+	}
+	return s.model
+}
+
 // Receive blocks until the next server message.
 func (s *LiveSession) Receive() (*genai.LiveServerMessage, error) {
 	if s == nil || s.inner == nil {
@@ -274,6 +478,10 @@ func (s *LiveSession) Receive() (*genai.LiveServerMessage, error) {
 func (s *LiveSession) Close() error {
 	if s == nil || s.inner == nil {
 		return nil
+	}
+	if s.client != nil && !s.started.IsZero() {
+		s.client.recordVoice(s.model, time.Since(s.started))
+		s.started = time.Time{}
 	}
 	return s.inner.Close()
 }

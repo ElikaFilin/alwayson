@@ -23,6 +23,13 @@ var changeFingerprintKeys = []string{
 	"model",
 	"change",
 	"verdict",
+	// Reflection notes (memory_key identity).
+	"memory_kind",
+	"verified",
+	"check_status",
+	"statement_hash",
+	"summary_hash",
+	"prompt_hash",
 }
 
 const defaultMemoryMap = "session"
@@ -170,7 +177,7 @@ func (c *Client) forgetNote(ctx context.Context, qn string) error {
 }
 
 func (c *Client) lookupMemoryNotes(ctx context.Context, typ string, attrs map[string]string, attrFilter, text, title string) ([]Note, error) {
-	query := firstNonEmpty(attrs["issue_id"], attrs["event_name"], attrs["about"], title, typ)
+	query := firstNonEmpty(attrs["issue_id"], attrs["event_name"], attrs["memory_key"], attrs["about"], title, typ)
 	args := c.searchArgsOn(c.memoryMapName(), query, "Memory", attrFilter, memorySearchLimit)
 	body, err := c.call(ctx, "search_graph", args)
 	if err != nil {
@@ -231,6 +238,9 @@ func memoryNoteMatches(n Note, typ string, attrs map[string]string) bool {
 	if name := attrs["event_name"]; name != "" {
 		return strings.TrimSpace(a["event_name"]) == name
 	}
+	if key := attrs["memory_key"]; key != "" {
+		return strings.TrimSpace(a["memory_key"]) == key
+	}
 	return false
 }
 
@@ -241,7 +251,7 @@ func memoryIdentityComplete(attrs map[string]string) bool {
 	if strings.TrimSpace(attrs["type"]) == "" || strings.TrimSpace(attrs["workspace"]) == "" {
 		return false
 	}
-	return strings.TrimSpace(attrs["issue_id"]) != "" || strings.TrimSpace(attrs["event_name"]) != ""
+	return strings.TrimSpace(attrs["issue_id"]) != "" || strings.TrimSpace(attrs["event_name"]) != "" || strings.TrimSpace(attrs["memory_key"]) != ""
 }
 
 func memoryIdentity(typ string, attrs map[string]string) (cacheKey, attrFilter string, ok bool) {
@@ -254,6 +264,11 @@ func memoryIdentity(typ string, attrs map[string]string) (cacheKey, attrFilter s
 	}
 	if name := strings.TrimSpace(attrs["event_name"]); name != "" {
 		return typ + "|" + ws + "|event_name|" + name, "event_name=" + name, true
+	}
+	// Reflection memory items, health summaries, and the reflection system
+	// prompt carry a stable memory_key instead of an issue or event id.
+	if key := strings.TrimSpace(attrs["memory_key"]); key != "" {
+		return typ + "|" + ws + "|memory_key|" + key, "memory_key=" + key, true
 	}
 	return "", "", false
 }

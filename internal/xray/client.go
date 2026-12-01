@@ -248,11 +248,59 @@ func (c *Client) FindService(ctx context.Context, name, namespace string, candid
 }
 
 func (c *Client) search(ctx context.Context, query, kind string, limit int) ([]Hit, error) {
-	body, err := c.call(ctx, "search_graph", c.searchArgs(query, kind, limit))
+	return c.searchOrdered(ctx, query, kind, "", limit)
+}
+
+func (c *Client) searchOrdered(ctx context.Context, query, kind, order string, limit int) ([]Hit, error) {
+	args := c.searchArgs(query, kind, limit)
+	if o := strings.TrimSpace(order); o != "" {
+		args["order"] = o
+	}
+	body, err := c.call(ctx, "search_graph", args)
 	if err != nil {
 		return nil, err
 	}
 	return parseHits(body), nil
+}
+
+// SearchServices lists kind=service hits, optionally ordered (for example
+// blast_radius:desc), and loads each into a Service via get_graph_node.
+func (c *Client) SearchServices(ctx context.Context, query, order string, limit int) ([]Service, error) {
+	if query == "" {
+		query = "services"
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	hits, err := c.searchOrdered(ctx, query, "service", order, limit)
+	if err != nil {
+		return nil, err
+	}
+	hits = filterHitsByMap(hits, c.graphMap)
+	var out []Service
+	for _, h := range hits {
+		if !isServiceKind(h.Kind) {
+			continue
+		}
+		name := firstNonEmpty(h.Title, qnSuffix(h.QN))
+		svc, err := c.loadService(ctx, h, name, "")
+		if err != nil || svc == nil {
+			continue
+		}
+		out = append(out, *svc)
+	}
+	return out, nil
+}
+
+// GetServiceByQN loads one service from get_graph_node. The qn already
+// includes the map name, so map is not sent.
+func (c *Client) GetServiceByQN(ctx context.Context, qn string) (*Service, error) {
+	qn = strings.TrimSpace(qn)
+	if qn == "" {
+		return nil, nil
+	}
+	hit := Hit{QN: qn, Kind: "service", Title: qnSuffix(qn)}
+	return c.loadService(ctx, hit, hit.Title, "")
 }
 
 func (c *Client) searchArgs(query, kind string, limit int) map[string]any {

@@ -50,6 +50,9 @@ func TestDefaultFlags(t *testing.T) {
 	if len(c.MCPServers) != 0 || len(c.MCPHeaders) != 0 || c.MCPListen != "" {
 		t.Fatalf("mcp defaults: servers=%v headers=%v listen=%q", c.MCPServers, c.MCPHeaders, c.MCPListen)
 	}
+	if c.EventsBuffer != 1000 {
+		t.Fatalf("EventsBuffer default = %d, want 1000", c.EventsBuffer)
+	}
 	if c.XRayServer != "xray" {
 		t.Fatalf("XRayServer default = %q, want xray", c.XRayServer)
 	}
@@ -105,6 +108,7 @@ func TestParseFlags(t *testing.T) {
 		"--mcp-header=github:X-Trace=abc",
 		"--mcp-header=github:Authorization=Bearer tok",
 		"--mcp-listen=:8090",
+		"--events-buffer=500",
 		"--xray-server=xray",
 		"--xray-map=trial-triage-services",
 		"--xray-memory-map=session",
@@ -152,6 +156,9 @@ func TestParseFlags(t *testing.T) {
 	}
 	if c.MCPListen != ":8090" {
 		t.Fatalf("MCPListen = %q, want :8090", c.MCPListen)
+	}
+	if c.EventsBuffer != 500 {
+		t.Fatalf("EventsBuffer = %d, want 500", c.EventsBuffer)
 	}
 	if len(c.MCPServers) != 3 {
 		t.Fatalf("MCPServers = %+v", c.MCPServers)
@@ -208,6 +215,11 @@ func TestValidateRejectsBadValues(t *testing.T) {
 	c.DedupMaxKeys = -1
 	if err := c.Validate(); err == nil {
 		t.Fatal("expected invalid dedup-max-keys to fail")
+	}
+	c = Default()
+	c.EventsBuffer = -1
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected invalid events-buffer to fail")
 	}
 	c = Default()
 	c.GeminiAuth = "oauth"
@@ -298,5 +310,38 @@ func TestXRayConfigured(t *testing.T) {
 	c.MCPServers = append(c.MCPServers, MCPServer{Name: "memory", URL: "http://127.0.0.1:8084/mcp"})
 	if !c.XRayConfigured() {
 		t.Fatal("expected true when names match")
+	}
+}
+
+func TestUsageFlags(t *testing.T) {
+	c := Default()
+	if c.UsageFlushInterval != time.Minute || c.UsageTTL != "35d" || c.DailyCostLimit != 0 {
+		t.Fatalf("usage defaults: flush=%s ttl=%s cost=%v", c.UsageFlushInterval, c.UsageTTL, c.DailyCostLimit)
+	}
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	c.AddFlags(fs)
+	args := []string{
+		"--model-limit=default=rpm:10,rpd:100",
+		"--model-limit=gemini-3.8-flash=rpm:5,vpd:15",
+		"--model-price=gemini-3.8-flash=in:1,out:2",
+		"--daily-cost-limit=3.5",
+		"--usage-flush-interval=30s",
+		"--usage-ttl=14d",
+	}
+	if err := fs.Parse(args); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c.DailyCostLimit != 3.5 || c.UsageFlushInterval != 30*time.Second || c.UsageTTL != "14d" {
+		t.Fatalf("parsed usage flags: %+v", c)
+	}
+	if len(c.ModelLimits) != 2 || len(c.ModelPrices) != 1 {
+		t.Fatalf("repeatable flags: limits=%v prices=%v", c.ModelLimits, c.ModelPrices)
+	}
+	c.ModelLimits = []string{"nolequals"}
+	if err := c.Validate(); err == nil {
+		t.Fatal("want invalid --model-limit")
 	}
 }

@@ -14,12 +14,29 @@ type Announcer interface {
 	Announce(ctx context.Context, iss issue.Issue) error
 }
 
+// TeamMessage is one reflection message for people: something new and worth
+// attention, with changes that share a cause grouped together.
+type TeamMessage struct {
+	Workspace string   `json:"workspace"`
+	Title     string   `json:"title"`
+	Body      string   `json:"body"`
+	Cause     string   `json:"cause,omitempty"`
+	Severity  string   `json:"severity,omitempty"`
+	IssueIDs  []string `json:"issue_ids,omitempty"`
+	Key       string   `json:"key"` // dedup key; the same key is announced once
+}
+
+// MessageAnnouncer sends reflection team messages. LogAnnouncer implements it.
+type MessageAnnouncer interface {
+	AnnounceMessage(ctx context.Context, msg TeamMessage) error
+}
+
 // Reflector holds non-critical issues for a later reflection loop.
 type Reflector interface {
 	Enqueue(iss issue.Issue)
 }
 
-// LogAnnouncer logs at error with announce=true and remembers a record in
+// LogAnnouncer logs at warn with announce=true and remembers a record in
 // x-ray so a last-day announcement lookup works.
 type LogAnnouncer struct {
 	Log       zerolog.Logger
@@ -29,7 +46,7 @@ type LogAnnouncer struct {
 
 // Announce implements Announcer.
 func (a LogAnnouncer) Announce(ctx context.Context, iss issue.Issue) error {
-	a.Log.Error().
+	a.Log.Warn().
 		Bool("announce", true).
 		Str("issue.id", iss.ID).
 		Str("severity", string(iss.Severity)).
@@ -48,6 +65,40 @@ func (a LogAnnouncer) Announce(ctx context.Context, iss issue.Issue) error {
 		"severity":  string(iss.Severity),
 	}
 	return a.Memory.Remember(ctx, text, "announcement "+iss.ID, "announcement", iss.Key.Service, "7d", extra)
+}
+
+// AnnounceMessage implements MessageAnnouncer: it logs at warn with
+// announce=true and remembers an announcement note keyed by msg.Key, so the
+// same message is not announced twice (also across restarts).
+func (a LogAnnouncer) AnnounceMessage(ctx context.Context, msg TeamMessage) error {
+	ws := first(msg.Workspace, a.Workspace)
+	a.Log.Warn().
+		Bool("announce", true).
+		Str("kind", "team_message").
+		Str("workspace", ws).
+		Str("title", msg.Title).
+		Str("cause", msg.Cause).
+		Str("severity", msg.Severity).
+		Strs("issue_ids", msg.IssueIDs).
+		Str("announce_key", msg.Key).
+		Str("body", msg.Body).
+		Msg("reflection message")
+	if a.Memory == nil {
+		return nil
+	}
+	text := "Announced: " + msg.Title
+	if msg.Body != "" {
+		text += ". " + msg.Body
+	}
+	extra := map[string]string{
+		"workspace":  ws,
+		"memory_key": "announce:" + msg.Key,
+		"source":     "reflection",
+	}
+	if msg.Severity != "" {
+		extra["severity"] = msg.Severity
+	}
+	return a.Memory.Remember(ctx, text, "announcement "+msg.Key, "announcement", ws, "7d", extra)
 }
 
 // QueueReflector is a stub that holds issues for the main-LLM reflection loop.

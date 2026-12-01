@@ -17,6 +17,7 @@ import (
 
 	"github.com/triageagent-dev/alwayson/internal/gemini"
 	mcpclient "github.com/triageagent-dev/alwayson/internal/mcp/client"
+	"github.com/triageagent-dev/alwayson/internal/observe"
 )
 
 // Options configure the Event informer and log filtering.
@@ -47,6 +48,8 @@ type Options struct {
 	// MCP is the optional manager for upstream MCP servers. Nil when no
 	// --mcp-server is configured (or none connected).
 	MCP *mcpclient.Manager
+	// Events is an optional buffer of Warning events for the get_events tool.
+	Events *observe.EventBuffer
 }
 
 // WarningHandler receives Warning events after they are logged (first
@@ -71,6 +74,8 @@ type Controller struct {
 	gemini   *gemini.Client
 	handler  WarningHandler
 	mcp      *mcpclient.Manager
+	events   *observe.EventBuffer
+	clock    Clock
 }
 
 // New builds a controller that watches only events.k8s.io/v1 Events.
@@ -90,6 +95,11 @@ func New(client kubernetes.Interface, opts Options, log zerolog.Logger) *Control
 		gemini:   opts.Gemini,
 		handler:  opts.WarningHandler,
 		mcp:      opts.MCP,
+		events:   opts.Events,
+		clock:    opts.Clock,
+	}
+	if c.clock == nil {
+		c.clock = realClock{}
 	}
 	if opts.Dedup {
 		c.deduper = newDeduper(opts.Clock, opts.DedupWindow, opts.DedupMaxKeys)
@@ -229,10 +239,12 @@ func (c *Controller) emit(rec logRecord) {
 			Time("first_seen", rec.firstSeen).
 			Time("last_seen", rec.lastSeen).
 			Msg("event repeats")
+		c.recordEvent(rec)
 		c.notifyWarning(s, rec.kind)
 		return
 	}
 	event.Msg(msgOrDefault(s.Message))
+	c.recordEvent(rec)
 	c.notifyWarning(s, rec.kind)
 }
 
@@ -247,6 +259,39 @@ func (c *Controller) notifyWarning(s Summary, kind string) {
 		return
 	}
 	c.handler.HandleWarning(s)
+}
+
+func (c *Controller) recordEvent(rec logRecord) {
+	if c == nil || c.events == nil {
+		return
+	}
+	s := rec.summary
+	if s.Type != "Warning" || s.Op == "delete" {
+		return
+	}
+	now := c.clock.Now()
+	first, last := rec.firstSeen, rec.lastSeen
+	if first.IsZero() {
+		first = now
+	}
+	if last.IsZero() {
+		last = now
+	}
+	c.events.Record(observe.EventRecord{
+		EventName:           s.EventName,
+		EventUID:            s.EventUID,
+		EventNamespace:      s.EventNamespace,
+		Type:                s.Type,
+		Reason:              s.Reason,
+		Message:             s.Message,
+		InvolvedKind:        s.InvolvedKind,
+		InvolvedNamespace:   s.InvolvedNamespace,
+		InvolvedName:        s.InvolvedName,
+		ReportingController: s.ReportingController,
+		Count:               s.Count,
+		FirstSeen:           first,
+		LastSeen:            last,
+	})
 }
 
 // shouldLog reports whether an event should be written. skipInfo drops only

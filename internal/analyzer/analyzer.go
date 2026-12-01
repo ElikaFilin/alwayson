@@ -14,6 +14,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/triageagent-dev/alwayson/internal/controller"
 	"github.com/triageagent-dev/alwayson/internal/issue"
+	"github.com/triageagent-dev/alwayson/internal/observe"
 	"github.com/triageagent-dev/alwayson/internal/xray"
 )
 
@@ -49,6 +50,18 @@ type Options struct {
 	ThresholdCritical float64
 	DecisionsEnabled  bool
 	DecisionTimeout   time.Duration
+	Events            *observe.EventBuffer
+	Services          *observe.ServiceCache
+	// Gate, if set, applies temporary reflection rules to Warning events
+	// (--reflection-rules). Nil means every event is handled normally.
+	Gate EventGate
+}
+
+// EventGate decides whether a temporary rule limits how an event is handled.
+// action is "suppress" (skip ingest) or "downgrade" (remember only, never an
+// issue). ok is false when no rule matches.
+type EventGate interface {
+	Gate(workspace string, s controller.Summary, service string) (action, ruleID string, ok bool)
 }
 
 // Analyzer consumes first-occurrence Warning events and dedup summaries,
@@ -73,6 +86,10 @@ type Analyzer struct {
 	decide chan string
 	stop   chan struct{}
 	done   chan struct{}
+
+	events   *observe.EventBuffer
+	services *observe.ServiceCache
+	gate     EventGate
 
 	// missingBlast tracks services whose search hit had no blast number, so
 	// the warning is logged only once per service.
@@ -119,6 +136,9 @@ func New(opts Options, log zerolog.Logger) *Analyzer {
 		decisions: opts.DecisionsEnabled,
 		timeout:   opts.DecisionTimeout,
 		log:       log.With().Str("component", "analyzer").Logger(),
+		events:    opts.Events,
+		services:  opts.Services,
+		gate:      opts.Gate,
 		ingest:    make(chan controller.Summary, ingestQueueSize),
 		decide:    make(chan string, decisionQueueSize),
 		stop:      make(chan struct{}),
@@ -128,6 +148,32 @@ func New(opts Options, log zerolog.Logger) *Analyzer {
 
 // Store returns the issue store.
 func (a *Analyzer) Store() *issue.Store { return a.store }
+
+func (a *Analyzer) markEvent(s controller.Summary, outcome, service string) {
+	if a == nil || a.events == nil {
+		return
+	}
+	a.events.SetOutcome(observe.EventRecord{
+		EventName:           s.EventName,
+		EventUID:            s.EventUID,
+		EventNamespace:      s.EventNamespace,
+		Type:                s.Type,
+		Reason:              s.Reason,
+		Message:             s.Message,
+		InvolvedKind:        s.InvolvedKind,
+		InvolvedNamespace:   s.InvolvedNamespace,
+		InvolvedName:        s.InvolvedName,
+		ReportingController: s.ReportingController,
+		Count:               s.Count,
+	}, outcome, service)
+}
+
+func (a *Analyzer) rememberService(svc xray.Service) {
+	if a == nil || a.services == nil {
+		return
+	}
+	a.services.Put(svc, a.clock.Now())
+}
 
 // Reflector returns the configured reflector (tests inspect the stub queue).
 func (a *Analyzer) Reflector() Reflector { return a.reflect }
@@ -226,7 +272,30 @@ func (a *Analyzer) ingestOne(ctx context.Context, s controller.Summary) {
 			Str("involved.kind", s.InvolvedKind).
 			Str("involved.name", s.InvolvedName).
 			Msg("service not found, dropping as noise")
+		a.markEvent(s, "dropped_noise", "")
 		return
+	}
+	a.rememberService(*svc)
+
+	downgrade := false
+	if a.gate != nil {
+		if action, ruleID, ok := a.gate.Gate(a.workspace, s, svc.Name); ok {
+			a.log.Info().
+				Str("component", "rules").
+				Str("rule.id", ruleID).
+				Str("action", action).
+				Str("service", svc.Name).
+				Str("reason", s.Reason).
+				Str("involved.name", s.InvolvedName).
+				Msg("reflection rule matched event")
+			switch action {
+			case "suppress":
+				a.markEvent(s, "suppressed:"+ruleID, svc.Name)
+				return
+			case "downgrade":
+				downgrade = true
+			}
+		}
 	}
 
 	text, title, extra := eventNote(s)
@@ -239,6 +308,11 @@ func (a *Analyzer) ingestOne(ctx context.Context, s controller.Summary) {
 		a.log.Warn().Err(err).Str("service", svc.Name).Msg("remember event failed")
 	}
 
+	if downgrade {
+		a.markEvent(s, "remembered", svc.Name)
+		return
+	}
+
 	if !svc.BlastKnown {
 		a.warnUnknownBlast(svc.Name)
 		a.log.Info().
@@ -248,6 +322,7 @@ func (a *Analyzer) ingestOne(ctx context.Context, s controller.Summary) {
 			Bool("blast_known", false).
 			Str("qn", svc.QN).
 			Msg("remembered event, blast unknown (treated as 0)")
+		a.markEvent(s, "remembered", svc.Name)
 		return
 	}
 
@@ -258,6 +333,7 @@ func (a *Analyzer) ingestOne(ctx context.Context, s controller.Summary) {
 			Float64("blast", svc.Blast).
 			Str("qn", svc.QN).
 			Msg("remembered event, blast below warning threshold")
+		a.markEvent(s, "remembered", svc.Name)
 		return
 	}
 
@@ -289,6 +365,7 @@ func (a *Analyzer) ingestOne(ctx context.Context, s controller.Summary) {
 		Str("severity", string(iss.Severity)).
 		Float64("blast", svc.Blast).
 		Msg("issue remembered")
+	a.markEvent(s, "issue:"+iss.ID, svc.Name)
 	if !isNew {
 		return
 	}

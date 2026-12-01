@@ -3,12 +3,14 @@ package server
 import (
 	"context"
 	"errors"
+	"github.com/google/jsonschema-go/jsonschema"
 	"net"
 	"net/http"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/rs/zerolog"
+	"github.com/triageagent-dev/alwayson/internal/usage"
 	"github.com/triageagent-dev/alwayson/internal/version"
 )
 
@@ -17,21 +19,63 @@ type Server struct {
 	addr    string
 	info    version.Info
 	log     zerolog.Logger
+	src     Sources
 	mcp     *mcp.Server
 	http    *http.Server
 	handler http.Handler
+	mux     *http.ServeMux
 }
 
-// New builds a Streamable HTTP MCP server that exposes get_version.
-// It does not listen until Start.
-func New(addr string, info version.Info, log zerolog.Logger) *Server {
+const (
+	descGetIssues       = "List open issues in the agent, or look up one issue by exact issue_id. List filters: minimum severity, exact service name, status, limit."
+	descGetEvents       = "List recent Warning events the controller saw, or look up one event by exact event_name or uid, or by exact involved object (involved_namespace + involved_kind + involved_name). List filters: namespace, reason, service, since, limit."
+	descGetServices     = "List services from the x-ray catalog, or look up one by exact name or qn. Each service includes name, qn, tier, team, domain, blast_radius and dependents when known, open_issue_count, last_looked_up, severity, upstream (services this one depends on) and downstream (services that depend on this one). An exact name or qn lookup always loads the full x-ray node (get_graph_node) so those edges are populated even if a search preview lacks them. Set refresh=true on a list query to search x-ray live (optional query, order like blast_radius:desc, and limit). For a multi-hop walk use get_dependencies."
+	descGetHealth       = "Latest reflection health summary per workspace: summary, when and why the pass ran, model, risk assessment for predicted problems, and counts of memory updates, messages and actions."
+	descGetDependencies = "Walk the service dependency graph from one service (name or qn required). direction is up (what it depends on), down (what depends on it), or both (default). depth is 1-3 hops (default 1). Uses the x-ray catalog and loads the full node so edges are populated. Read-only."
+	descGetUsage        = "Current per-model usage versus configured caps (requests, tokens, voice minutes, estimated cost). Optional model filter. Windows are the current calendar minute, hour and day. Daily and hourly counts persist in x-ray memory; minute windows reset on restart. Costs are estimates, not billed amounts. Read-only."
+)
+
+// New builds a Streamable HTTP MCP server that exposes get_version,
+// get_issues, get_events, get_services, get_health, get_dependencies, and get_usage. It does not listen until Start.
+// A nil Sources field makes that tool return an empty list and a note.
+func New(addr string, info version.Info, log zerolog.Logger, src Sources) *Server {
 	impl := &mcp.Implementation{Name: "alwayson", Version: info.Version}
 	srv := mcp.NewServer(impl, nil)
-	s := &Server{addr: addr, info: info, log: log.With().Str("component", "mcp-server").Logger(), mcp: srv}
+	s := &Server{addr: addr, info: info, log: log.With().Str("component", "mcp-server").Logger(), src: src, mcp: srv}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_version",
 		Description: "Return alwayson build version, commit, build date, Go version, and optional kube context.",
 	}, s.getVersion)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:         "get_issues",
+		OutputSchema: listOutputSchema[getIssuesOut]("issues"),
+		Description:  descGetIssues,
+	}, s.getIssues)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:         "get_events",
+		OutputSchema: listOutputSchema[getEventsOut]("events"),
+		Description:  descGetEvents,
+	}, s.getEvents)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:         "get_services",
+		OutputSchema: listItemSchema[getServicesOut, ServiceView]("services"),
+		Description:  descGetServices,
+	}, s.getServices)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:         "get_health",
+		OutputSchema: listOutputSchema[getHealthOut]("health"),
+		Description:  descGetHealth,
+	}, s.getHealth)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:         "get_dependencies",
+		OutputSchema: depOutputSchema(),
+		Description:  descGetDependencies,
+	}, s.getDependencies)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:         "get_usage",
+		OutputSchema: listItemSchema[getUsageOut, usage.ModelSnap]("models"),
+		Description:  descGetUsage,
+	}, s.getUsage)
 
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return srv
@@ -40,8 +84,16 @@ func New(addr string, info version.Info, log zerolog.Logger) *Server {
 	mux.Handle("/mcp", handler)
 	mux.Handle("/mcp/", handler)
 	s.handler = mux
+	s.mux = mux
 	s.http = &http.Server{Addr: addr, Handler: mux}
 	return s
+}
+
+// Handle mounts an extra handler on the same listener (for example the web
+// UI at "/"). /mcp stays registered and, being more specific, keeps winning.
+// Call before Start.
+func (s *Server) Handle(pattern string, h http.Handler) {
+	s.mux.Handle(pattern, h)
 }
 
 // Handler returns the HTTP handler (for tests).
@@ -79,4 +131,62 @@ func (s *Server) Start(ctx context.Context) error {
 // ServeHTTP implements http.Handler (tests).
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.handler.ServeHTTP(w, r)
+}
+
+// listOutputSchema infers the output schema of T and pins the list property to
+// a plain array of objects. The inferred ["null","array"] type (from a Go
+// slice) is rejected by some MCP clients, such as the MCP Inspector; handlers
+// always return a non-nil list.
+func listOutputSchema[T any](prop string) *jsonschema.Schema {
+	sch, err := jsonschema.For[T](nil)
+	if err != nil {
+		panic(err)
+	}
+	if p, ok := sch.Properties[prop]; ok {
+		p.Type = "array"
+		p.Types = nil
+		if !contains(sch.Required, prop) {
+			sch.Required = append(sch.Required, prop)
+		}
+	}
+	return sch
+}
+
+// listItemSchema is listOutputSchema with object items described by Item
+// (so get_services advertises upstream, downstream, blast_radius, ...).
+func listItemSchema[Out, Item any](prop string) *jsonschema.Schema {
+	sch := listOutputSchema[Out](prop)
+	item, err := jsonschema.For[Item](nil)
+	if err != nil {
+		panic(err)
+	}
+	item.Type = "object"
+	item.Types = nil
+	if p, ok := sch.Properties[prop]; ok {
+		p.Items = item
+	}
+	return sch
+}
+
+func depOutputSchema() *jsonschema.Schema {
+	sch, err := jsonschema.For[getDependenciesOut](nil)
+	if err != nil {
+		panic(err)
+	}
+	for _, prop := range []string{"upstream", "downstream"} {
+		if p, ok := sch.Properties[prop]; ok {
+			p.Type = "array"
+			p.Types = nil
+		}
+	}
+	return sch
+}
+
+func contains(xs []string, x string) bool {
+	for _, v := range xs {
+		if v == x {
+			return true
+		}
+	}
+	return false
 }

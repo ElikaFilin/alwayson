@@ -126,7 +126,7 @@ func issueNote(iss issue.Issue) (text, title string, extra map[string]string) {
 		"involved_kind":      iss.Key.InvolvedKind,
 		"involved_name":      iss.Key.InvolvedName,
 		"involved_namespace": iss.Key.InvolvedNamespace,
-		"status":             "open",
+		"status":             issue.StatusOf(iss),
 	}
 	if n := len(iss.Events); n > 0 {
 		last := iss.Events[n-1]
@@ -134,6 +134,12 @@ func issueNote(iss issue.Issue) (text, title string, extra map[string]string) {
 		if last.Note != "" {
 			extra["message"] = last.Note
 		}
+	}
+	if issue.StatusOf(iss) == issue.StatusClosed && !iss.ClosedAt.IsZero() {
+		extra["closed_at"] = iss.ClosedAt.UTC().Format("2006-01-02T15:04:05Z07:00")
+	}
+	if iss.CloseReason != "" {
+		extra["close_reason"] = iss.CloseReason
 	}
 	return text, title, extra
 }

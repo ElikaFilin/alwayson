@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"strings"
@@ -36,6 +37,10 @@ type Config struct {
 	LiveModel     string
 	// Timeout applied to each request context. Zero means 30s.
 	Timeout time.Duration
+	// HTTPClient and BaseURL override the genai transport. Tests use these
+	// to point at an httptest server. They are not flags.
+	HTTPClient *http.Client
+	BaseURL    string
 }
 
 // Resolved is a genai client config plus the auth mode that was selected.
@@ -153,6 +158,12 @@ func Resolve(cfg Config) (Resolved, error) {
 		res.Location = cfg.Location
 	default:
 		return Resolved{}, fmt.Errorf("unknown gemini auth %q", auth)
+	}
+	if cfg.HTTPClient != nil {
+		out.HTTPClient = cfg.HTTPClient
+	}
+	if strings.TrimSpace(cfg.BaseURL) != "" {
+		out.HTTPOptions.BaseURL = strings.TrimSpace(cfg.BaseURL)
 	}
 	return res, nil
 }
