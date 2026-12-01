@@ -10,6 +10,7 @@ import (
 
 	"github.com/triageagent-dev/alwayson/internal/config"
 	"github.com/triageagent-dev/alwayson/internal/controller"
+	"github.com/triageagent-dev/alwayson/internal/gemini"
 	"github.com/triageagent-dev/alwayson/internal/kube"
 	"github.com/triageagent-dev/alwayson/internal/logger"
 )
@@ -66,6 +67,8 @@ func run() error {
 		Bool("dedup", cfg.Dedup).
 		Dur("dedupWindow", cfg.DedupWindow).
 		Int("dedupMaxKeys", cfg.DedupMaxKeys).
+		Bool("gemini", cfg.Gemini).
+		Str("geminiAuth", cfg.GeminiAuth).
 		Float32("qps", restCfg.QPS).
 		Int("burst", restCfg.Burst).
 		Msg("connected to cluster")
@@ -75,6 +78,22 @@ func run() error {
 		return err
 	}
 
+	var gem *gemini.Client
+	if cfg.Gemini {
+		gem, err = gemini.New(context.Background(), gemini.Config{
+			Auth:          cfg.GeminiAuth,
+			Project:       cfg.GeminiProject,
+			Location:      cfg.GeminiLocation,
+			DecisionModel: cfg.GeminiDecisionModel,
+			FastModel:     cfg.GeminiFastModel,
+			LiveModel:     cfg.GeminiLiveModel,
+			Timeout:       cfg.GeminiTimeout,
+		}, log)
+		if err != nil {
+			return err
+		}
+	}
+
 	ctrl := controller.New(client, controller.Options{
 		Namespace:    cfg.Namespace,
 		Resync:       cfg.Resync,
@@ -82,6 +101,7 @@ func run() error {
 		Dedup:        cfg.Dedup,
 		DedupWindow:  cfg.DedupWindow,
 		DedupMaxKeys: cfg.DedupMaxKeys,
+		Gemini:       gem,
 	}, log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

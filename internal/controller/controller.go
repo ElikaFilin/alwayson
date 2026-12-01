@@ -14,6 +14,8 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
+
+	"github.com/triageagent-dev/alwayson/internal/gemini"
 )
 
 // Options configure the Event informer and log filtering.
@@ -34,6 +36,18 @@ type Options struct {
 	DedupMaxKeys int
 	// Clock is used for dedup windows. Nil uses the real wall clock.
 	Clock Clock
+	// Gemini is the optional Gemini client. Nil when --gemini is off.
+	// Event handlers do not call it yet.
+	Gemini *gemini.Client
+	// Analyzer is an optional hook for future event classification.
+	// It is accepted and stored, but not invoked.
+	Analyzer EventAnalyzer
+}
+
+// EventAnalyzer is a hook for future Gemini-backed event analysis.
+// Handlers do not call it yet.
+type EventAnalyzer interface {
+	Analyze(ctx context.Context, text string) error
 }
 
 // Controller runs a SharedInformerFactory informer for events.k8s.io/v1
@@ -46,6 +60,8 @@ type Controller struct {
 	log      zerolog.Logger
 	skipInfo bool
 	deduper  *deduper
+	gemini   *gemini.Client
+	analyzer EventAnalyzer
 }
 
 // New builds a controller that watches only events.k8s.io/v1 Events.
@@ -62,6 +78,8 @@ func New(client kubernetes.Interface, opts Options, log zerolog.Logger) *Control
 		informer: factory.Events().V1().Events().Informer(),
 		log:      log.With().Str("controller", "events").Logger(),
 		skipInfo: opts.SkipInfo,
+		gemini:   opts.Gemini,
+		analyzer: opts.Analyzer,
 	}
 	if opts.Dedup {
 		c.deduper = newDeduper(opts.Clock, opts.DedupWindow, opts.DedupMaxKeys)

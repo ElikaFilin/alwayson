@@ -9,19 +9,27 @@ import (
 
 // Config holds process flags for alwayson.
 type Config struct {
-	Kubeconfig   string
-	Context      string
-	Master       string
-	Namespace    string
-	Resync       time.Duration
-	LogLevel     string
-	LogFormat    string
-	SkipInfo     bool
-	Dedup        bool
-	DedupWindow  time.Duration
-	DedupMaxKeys int
-	QPS          float64
-	Burst        int
+	Kubeconfig          string
+	Context             string
+	Master              string
+	Namespace           string
+	Resync              time.Duration
+	LogLevel            string
+	LogFormat           string
+	SkipInfo            bool
+	Dedup               bool
+	DedupWindow         time.Duration
+	DedupMaxKeys        int
+	Gemini              bool
+	GeminiAuth          string
+	GeminiProject       string
+	GeminiLocation      string
+	GeminiDecisionModel string
+	GeminiFastModel     string
+	GeminiLiveModel     string
+	GeminiTimeout       time.Duration
+	QPS                 float64
+	Burst               int
 }
 
 // Default returns flag defaults. An empty Kubeconfig means "use the KUBECONFIG
@@ -29,15 +37,22 @@ type Config struct {
 // when no kubeconfig file is found.
 func Default() Config {
 	return Config{
-		Resync:       0,
-		LogLevel:     "info",
-		LogFormat:    "console",
-		Dedup:        true,
-		DedupWindow:  5 * time.Minute,
-		DedupMaxKeys: 10000,
-		QPS:          50,
-		Burst:        100,
-		SkipInfo:     true,
+		Resync:              0,
+		LogLevel:            "info",
+		LogFormat:           "console",
+		SkipInfo:            true,
+		Dedup:               true,
+		DedupWindow:         5 * time.Minute,
+		DedupMaxKeys:        10000,
+		Gemini:              false,
+		GeminiAuth:          "auto",
+		GeminiLocation:      "global",
+		GeminiDecisionModel: "gemini-decision-1",
+		GeminiFastModel:     "gemini-3.5-flash-lite",
+		GeminiLiveModel:     "gemini-3.8-live",
+		GeminiTimeout:       30 * time.Second,
+		QPS:                 50,
+		Burst:               100,
 	}
 }
 
@@ -65,6 +80,22 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 		"Window for Event deduplication. After it expires, a summary line is logged for any suppressed repeats.")
 	fs.IntVar(&c.DedupMaxKeys, "dedup-max-keys", c.DedupMaxKeys,
 		"Maximum number of Event keys to track for deduplication. Idle keys older than twice --dedup-window are dropped; if the cap is hit, the least recently updated keys are evicted.")
+	fs.BoolVar(&c.Gemini, "gemini", c.Gemini,
+		"Enable the Gemini client at startup. Auth is --gemini-auth (auto, apikey, or adc). Event handling is unchanged until an analyzer is wired up.")
+	fs.StringVar(&c.GeminiAuth, "gemini-auth", c.GeminiAuth,
+		"Gemini auth: auto (default; GEMINI_API_KEY if set, otherwise ADC), apikey (GEMINI_API_KEY, Developer API), or adc (gcloud application-default credentials, Vertex AI).")
+	fs.StringVar(&c.GeminiProject, "gemini-project", c.GeminiProject,
+		"Google Cloud project for ADC/Vertex. Defaults to $GOOGLE_CLOUD_PROJECT, then the current gcloud project.")
+	fs.StringVar(&c.GeminiLocation, "gemini-location", c.GeminiLocation,
+		"Vertex AI location for ADC auth. Defaults to global (use us-central1 if a model requires a regional endpoint).")
+	fs.StringVar(&c.GeminiDecisionModel, "gemini-decision-model", c.GeminiDecisionModel,
+		"Model ID for Decide (default gemini-decision-1, Decisions API).")
+	fs.StringVar(&c.GeminiFastModel, "gemini-fast-model", c.GeminiFastModel,
+		"Model ID for Summarize/Classify (default gemini-3.5-flash-lite).")
+	fs.StringVar(&c.GeminiLiveModel, "gemini-live-model", c.GeminiLiveModel,
+		"Model ID for Live sessions (default gemini-3.8-live).")
+	fs.DurationVar(&c.GeminiTimeout, "gemini-timeout", c.GeminiTimeout,
+		"Timeout for each Gemini request (default 30s).")
 	fs.Float64Var(&c.QPS, "qps", c.QPS,
 		"Maximum queries per second to the API server.")
 	fs.IntVar(&c.Burst, "burst", c.Burst,
@@ -95,6 +126,14 @@ func (c *Config) Validate() error {
 	}
 	if c.DedupMaxKeys < 0 {
 		return fmt.Errorf("invalid --dedup-max-keys %d (must be >= 0)", c.DedupMaxKeys)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.GeminiAuth)) {
+	case "", "auto", "apikey", "adc":
+	default:
+		return fmt.Errorf("invalid --gemini-auth %q (want auto, apikey, or adc)", c.GeminiAuth)
+	}
+	if c.GeminiTimeout < 0 {
+		return fmt.Errorf("invalid --gemini-timeout %s (must be >= 0)", c.GeminiTimeout)
 	}
 	return nil
 }

@@ -74,6 +74,14 @@ SIGINT and SIGTERM stop the informer cleanly after the cache has synced.
 | `--dedup` | `true` | Collapse repeated Events that share type, reason, involved object, note, and reporting controller |
 | `--dedup-window` | `5m` | Window for that collapse; a summary is logged when it expires |
 | `--dedup-max-keys` | `10000` | Maximum tracked Event keys; idle keys older than twice the window are dropped |
+| `--gemini` | `false` | Construct a Gemini client at startup (event handling is unchanged until an analyzer is wired) |
+| `--gemini-auth` | `auto` | `auto` (GEMINI_API_KEY if set, otherwise ADC), `apikey`, or `adc` |
+| `--gemini-project` | (ADC) | Vertex project; falls back to `$GOOGLE_CLOUD_PROJECT`, then the current gcloud project |
+| `--gemini-location` | `global` | Vertex location for ADC; use `us-central1` if a model needs a regional endpoint |
+| `--gemini-decision-model` | `gemini-decision-1` | Model for Decide |
+| `--gemini-fast-model` | `gemini-3.5-flash-lite` | Model for Summarize/Classify |
+| `--gemini-live-model` | `gemini-3.8-live` | Model for Live sessions |
+| `--gemini-timeout` | `30s` | Timeout per Gemini request |
 | `--qps` | `50` | API server QPS |
 | `--burst` | `100` | API server burst |
 
@@ -118,3 +126,33 @@ docker run --rm -v "$HOME/.kube/config":/kube/config:ro alwayson \
 ```
 
 In-cluster, omit `--kubeconfig` and give the controller a Role that can `get`, `list`, and `watch` `events` in `events.k8s.io`.
+
+## Gemini
+
+Optional. Enable with `--gemini`. This constructs a client from [google.golang.org/genai](https://pkg.go.dev/google.golang.org/genai) and stores it on the controller; Event handlers do not call it yet.
+
+There are exactly two auth options, selected by `--gemini-auth` (default `auto`):
+
+- **apikey** — Gemini Developer API, credentials from `GEMINI_API_KEY` only.
+- **adc** — Vertex AI, using Application Default Credentials from the current account (`gcloud auth application-default login`). Project comes from `--gemini-project`, then `$GOOGLE_CLOUD_PROJECT`, then `gcloud config get-value project`. Location comes from `--gemini-location` (default `global`; some models may need `us-central1`).
+
+`auto` uses the API key if `GEMINI_API_KEY` is set, otherwise ADC. Startup logs the chosen auth mode, never the key.
+
+The client is always created with API version `v1beta`, because the Live API and the Decisions API are served only on v1beta in the Developer API.
+
+Default model IDs (all valid, not substituted):
+
+| Flag | Default | Role |
+| --- | --- | --- |
+| `--gemini-decision-model` | `gemini-decision-1` | Decisions API: calibrated yes/no, choice, and score answers over shared input. Available on the Gemini Developer API (`v1beta`) only, not Vertex AI. `Decide` also offers GenerateContent with JSON structured output on this model ID. |
+| `--gemini-fast-model` | `gemini-3.5-flash-lite` | Cheap, high-throughput `GenerateContent` for Summarize/Classify. |
+| `--gemini-live-model` | `gemini-3.8-live` | Default Live API model for low-latency bidirectional sessions (`client.Live.Connect`). Closest sibling: `gemini-3.8-live-extended-thinking`. |
+
+```bash
+export GEMINI_API_KEY=...   # never commit this
+./bin/alwayson --gemini --gemini-auth=apikey
+
+# or, current gcloud account via ADC / Vertex
+gcloud auth application-default login
+./bin/alwayson --gemini --gemini-auth=adc --gemini-project=my-project
+```
