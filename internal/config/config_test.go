@@ -50,6 +50,27 @@ func TestDefaultFlags(t *testing.T) {
 	if len(c.MCPServers) != 0 || len(c.MCPHeaders) != 0 || c.MCPListen != "" {
 		t.Fatalf("mcp defaults: servers=%v headers=%v listen=%q", c.MCPServers, c.MCPHeaders, c.MCPListen)
 	}
+	if c.XRayServer != "xray" {
+		t.Fatalf("XRayServer default = %q, want xray", c.XRayServer)
+	}
+	if c.XRayMap != "" {
+		t.Fatalf("XRayMap default = %q, want empty", c.XRayMap)
+	}
+	if c.XRayMemoryMap != "session" {
+		t.Fatalf("XRayMemoryMap default = %q, want session", c.XRayMemoryMap)
+	}
+	if c.ThresholdWarning != 0.2 || c.ThresholdCritical != 0.5 {
+		t.Fatalf("thresholds default = %v/%v, want 0.2/0.5", c.ThresholdWarning, c.ThresholdCritical)
+	}
+	if !c.DecisionsSeverity {
+		t.Fatal("DecisionsSeverity default = false, want true")
+	}
+	if c.DecisionTimeout != 20*time.Second {
+		t.Fatalf("DecisionTimeout default = %s, want 20s", c.DecisionTimeout)
+	}
+	if c.Workspace != "" {
+		t.Fatalf("Workspace default = %q, want empty (derived from kube context)", c.Workspace)
+	}
 }
 
 func TestParseFlags(t *testing.T) {
@@ -84,6 +105,14 @@ func TestParseFlags(t *testing.T) {
 		"--mcp-header=github:X-Trace=abc",
 		"--mcp-header=github:Authorization=Bearer tok",
 		"--mcp-listen=:8090",
+		"--xray-server=xray",
+		"--xray-map=trial-triage-services",
+		"--xray-memory-map=session",
+		"--workspace=panda",
+		"--threshold-warning=0.25",
+		"--threshold-critical=0.6",
+		"--decisions-severity=false",
+		"--decision-timeout=10s",
 	}
 	if err := fs.Parse(args); err != nil {
 		t.Fatal(err)
@@ -139,6 +168,24 @@ func TestParseFlags(t *testing.T) {
 	if len(c.MCPHeaders) != 2 || c.MCPHeaders[0].Server != "github" || c.MCPHeaders[0].Key != "X-Trace" || c.MCPHeaders[0].Value != "abc" {
 		t.Fatalf("MCPHeaders = %+v", c.MCPHeaders)
 	}
+	if c.XRayServer != "xray" || c.Workspace != "panda" {
+		t.Fatalf("pipeline identity: xray=%s workspace=%s", c.XRayServer, c.Workspace)
+	}
+	if c.XRayMap != "trial-triage-services" {
+		t.Fatalf("XRayMap = %q, want trial-triage-services", c.XRayMap)
+	}
+	if c.XRayMemoryMap != "session" {
+		t.Fatalf("XRayMemoryMap = %q, want session", c.XRayMemoryMap)
+	}
+	if c.ThresholdWarning != 0.25 || c.ThresholdCritical != 0.6 {
+		t.Fatalf("thresholds = %v/%v", c.ThresholdWarning, c.ThresholdCritical)
+	}
+	if c.DecisionsSeverity {
+		t.Fatal("DecisionsSeverity = true, want false")
+	}
+	if c.DecisionTimeout != 10*time.Second {
+		t.Fatalf("DecisionTimeout = %s, want 10s", c.DecisionTimeout)
+	}
 }
 
 func TestValidateRejectsBadValues(t *testing.T) {
@@ -166,6 +213,17 @@ func TestValidateRejectsBadValues(t *testing.T) {
 	c.GeminiAuth = "oauth"
 	if err := c.Validate(); err == nil {
 		t.Fatal("expected invalid gemini-auth to fail")
+	}
+	c = Default()
+	c.ThresholdWarning = 0.8
+	c.ThresholdCritical = 0.5
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected warning > critical to fail")
+	}
+	c = Default()
+	c.ThresholdCritical = 1.5
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected threshold-critical out of range to fail")
 	}
 }
 
@@ -221,5 +279,24 @@ func TestMCPClientSpecsBearerFromEnv(t *testing.T) {
 	specs = c.MCPClientSpecs()
 	if got := specs[0].Headers.Get("Authorization"); got != "Bearer explicit" {
 		t.Fatalf("explicit Authorization = %q", got)
+	}
+}
+
+func TestXRayConfigured(t *testing.T) {
+	c := Default()
+	if c.XRayConfigured() {
+		t.Fatal("expected false with no mcp servers")
+	}
+	c.MCPServers = []MCPServer{{Name: "xray", URL: "http://127.0.0.1:8084/mcp"}}
+	if !c.XRayConfigured() {
+		t.Fatal("expected true when xray server is listed")
+	}
+	c.XRayServer = "memory"
+	if c.XRayConfigured() {
+		t.Fatal("expected false when --xray-server does not match")
+	}
+	c.MCPServers = append(c.MCPServers, MCPServer{Name: "memory", URL: "http://127.0.0.1:8084/mcp"})
+	if !c.XRayConfigured() {
+		t.Fatal("expected true when names match")
 	}
 }

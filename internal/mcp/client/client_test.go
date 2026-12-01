@@ -28,6 +28,9 @@ func TestNilManagerIsSafe(t *testing.T) {
 	if names := m.Servers(); names != nil {
 		t.Fatalf("Servers = %v", names)
 	}
+	if m.HasServer("local") {
+		t.Fatal("HasServer on nil manager")
+	}
 }
 
 func TestGetVersionRoundTrip(t *testing.T) {
@@ -57,6 +60,9 @@ func TestGetVersionRoundTrip(t *testing.T) {
 	}
 	if len(tools) != 1 || tools[0].Name != "get_version" {
 		t.Fatalf("tools = %+v", tools)
+	}
+	if !mgr.HasServer("local") || mgr.HasServer("missing") {
+		t.Fatalf("HasServer local/missing = %v/%v", mgr.HasServer("local"), mgr.HasServer("missing"))
 	}
 
 	res, err := mgr.CallTool(ctx, "local", "get_version", map[string]any{})

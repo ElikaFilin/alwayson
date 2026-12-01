@@ -51,8 +51,9 @@ func (s *Server) getVersion(_ context.Context, _ *mcp.CallToolRequest, _ struct{
 	return nil, s.info, nil
 }
 
-// Start listens on addr and serves until ctx is cancelled, then shuts down
-// gracefully. Bind errors are returned immediately.
+// Start binds addr and serves in the background until ctx is cancelled, then
+// shuts down gracefully. It returns as soon as the listener is bound, so the
+// controller keeps running; bind errors are returned immediately.
 func (s *Server) Start(ctx context.Context) error {
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
@@ -67,10 +68,11 @@ func (s *Server) Start(ctx context.Context) error {
 			s.log.Warn().Err(err).Msg("mcp server shutdown")
 		}
 	}()
-	err = s.http.Serve(ln)
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
+	go func() {
+		if err := s.http.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			s.log.Error().Err(err).Msg("mcp server stopped")
+		}
+	}()
 	return nil
 }
 

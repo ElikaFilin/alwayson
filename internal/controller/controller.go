@@ -40,19 +40,23 @@ type Options struct {
 	// Gemini is the optional Gemini client. Nil when --gemini is off.
 	// Event handlers do not call it yet.
 	Gemini *gemini.Client
-	// Analyzer is an optional hook for future event classification.
-	// It is accepted and stored, but not invoked.
-	Analyzer EventAnalyzer
+	// WarningHandler is invoked for Warning events that are first occurrences
+	// of a dedup key, or dedup summaries, after they are logged. It must not
+	// block; implementations enqueue work and return. Nil disables the pipeline.
+	WarningHandler WarningHandler
 	// MCP is the optional manager for upstream MCP servers. Nil when no
-	// --mcp-server is configured (or none connected). Event handlers do not call it yet.
+	// --mcp-server is configured (or none connected).
 	MCP *mcpclient.Manager
 }
 
-// EventAnalyzer is a hook for future Gemini-backed event analysis.
-// Handlers do not call it yet.
-type EventAnalyzer interface {
-	Analyze(ctx context.Context, text string) error
+// WarningHandler receives Warning events after they are logged (first
+// occurrence or a dedup summary, never suppressed repeats or deletes).
+type WarningHandler interface {
+	HandleWarning(s Summary)
 }
+
+// EventAnalyzer is kept as an alias of WarningHandler for older call sites.
+type EventAnalyzer = WarningHandler
 
 // Controller runs a SharedInformerFactory informer for events.k8s.io/v1
 // Events and logs add/update/delete notifications. It is workqueue-free
@@ -65,7 +69,7 @@ type Controller struct {
 	skipInfo bool
 	deduper  *deduper
 	gemini   *gemini.Client
-	analyzer EventAnalyzer
+	handler  WarningHandler
 	mcp      *mcpclient.Manager
 }
 
@@ -84,7 +88,7 @@ func New(client kubernetes.Interface, opts Options, log zerolog.Logger) *Control
 		log:      log.With().Str("controller", "events").Logger(),
 		skipInfo: opts.SkipInfo,
 		gemini:   opts.Gemini,
-		analyzer: opts.Analyzer,
+		handler:  opts.WarningHandler,
 		mcp:      opts.MCP,
 	}
 	if opts.Dedup {
@@ -225,9 +229,24 @@ func (c *Controller) emit(rec logRecord) {
 			Time("first_seen", rec.firstSeen).
 			Time("last_seen", rec.lastSeen).
 			Msg("event repeats")
+		c.notifyWarning(s, rec.kind)
 		return
 	}
 	event.Msg(msgOrDefault(s.Message))
+	c.notifyWarning(s, rec.kind)
+}
+
+func (c *Controller) notifyWarning(s Summary, kind string) {
+	if c.handler == nil {
+		return
+	}
+	if s.Type != "Warning" || s.Op == "delete" {
+		return
+	}
+	if kind != recordEvent && kind != recordSummary {
+		return
+	}
+	c.handler.HandleWarning(s)
 }
 
 // shouldLog reports whether an event should be written. skipInfo drops only

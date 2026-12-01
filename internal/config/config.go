@@ -31,6 +31,14 @@ type Config struct {
 	MCPServers          []MCPServer
 	MCPHeaders          []MCPHeader
 	MCPListen           string
+	XRayServer          string
+	XRayMap             string
+	XRayMemoryMap       string
+	Workspace           string
+	ThresholdWarning    float64
+	ThresholdCritical   float64
+	DecisionsSeverity   bool
+	DecisionTimeout     time.Duration
 	QPS                 float64
 	Burst               int
 }
@@ -54,6 +62,12 @@ func Default() Config {
 		GeminiFastModel:     "gemini-3.5-flash-lite",
 		GeminiLiveModel:     "gemini-3.8-live",
 		GeminiTimeout:       30 * time.Second,
+		XRayServer:          "xray",
+		XRayMemoryMap:       "session",
+		ThresholdWarning:    0.2,
+		ThresholdCritical:   0.5,
+		DecisionsSeverity:   true,
+		DecisionTimeout:     20 * time.Second,
 		QPS:                 50,
 		Burst:               100,
 	}
@@ -84,7 +98,7 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 	fs.IntVar(&c.DedupMaxKeys, "dedup-max-keys", c.DedupMaxKeys,
 		"Maximum number of Event keys to track for deduplication. Idle keys older than twice --dedup-window are dropped; if the cap is hit, the least recently updated keys are evicted.")
 	fs.BoolVar(&c.Gemini, "gemini", c.Gemini,
-		"Enable the Gemini client at startup. Auth is --gemini-auth (auto, apikey, or adc). Event handling is unchanged until an analyzer is wired up.")
+		"Enable the Gemini client at startup. Required for the EventAnalyzer decision loop (decisions.severity). Auth is --gemini-auth (auto, apikey, or adc).")
 	fs.StringVar(&c.GeminiAuth, "gemini-auth", c.GeminiAuth,
 		"Gemini auth: auto (default; GEMINI_API_KEY if set, otherwise ADC), apikey (GEMINI_API_KEY, Developer API), or adc (gcloud application-default credentials, Vertex AI).")
 	fs.StringVar(&c.GeminiProject, "gemini-project", c.GeminiProject,
@@ -105,6 +119,22 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 		"Extra HTTP header for an upstream MCP server, repeatable. Format name:Key=Value. A bearer token can also come from MCP_<NAME>_TOKEN.")
 	fs.StringVar(&c.MCPListen, "mcp-listen", c.MCPListen,
 		"Listen address for the alwayson MCP server (Streamable HTTP at /mcp). Empty (default) disables it. Example: :8090.")
+	fs.StringVar(&c.XRayServer, "xray-server", c.XRayServer,
+		"Name of the --mcp-server that exposes x-ray tools (search_graph, remember, recall, ...). Default xray. The ingest pipeline is enabled only when this name is configured as an --mcp-server.")
+	fs.StringVar(&c.XRayMap, "xray-map", c.XRayMap,
+		"x-ray graph map to search for services (search_graph map parameter). Empty (default) omits map and searches the server default. Example: trial-triage-services. get_graph_node does not send map; the qn already starts with the map name.")
+	fs.StringVar(&c.XRayMemoryMap, "xray-memory-map", c.XRayMemoryMap,
+		"x-ray map used to look up saved history before remember (search_graph map, default session). recall does not send map. Service details still use --xray-map.")
+	fs.StringVar(&c.Workspace, "workspace", c.Workspace,
+		"Workspace name used as the decisions.severity config key and on remembered issues. Defaults to the kube context.")
+	fs.Float64Var(&c.ThresholdWarning, "threshold-warning", c.ThresholdWarning,
+		"Blast-radius lower bound for a warning issue (default 0.2). Blast in [warning, critical) opens a warning issue; below this the event is only remembered.")
+	fs.Float64Var(&c.ThresholdCritical, "threshold-critical", c.ThresholdCritical,
+		"Blast-radius lower bound for a critical issue (default 0.5, inclusive).")
+	fs.BoolVar(&c.DecisionsSeverity, "decisions-severity", c.DecisionsSeverity,
+		"Run the decision model (gemini-decision-1) on new issues (decisions.severity). On by default. If off, Gemini is disabled, the call fails, or it exceeds --decision-timeout, the starting severity stays.")
+	fs.DurationVar(&c.DecisionTimeout, "decision-timeout", c.DecisionTimeout,
+		"Timeout for a decision-model call (default 20s). On timeout the starting severity stays.")
 	fs.Float64Var(&c.QPS, "qps", c.QPS,
 		"Maximum queries per second to the API server.")
 	fs.IntVar(&c.Burst, "burst", c.Burst,
@@ -144,6 +174,21 @@ func (c *Config) Validate() error {
 	if c.GeminiTimeout < 0 {
 		return fmt.Errorf("invalid --gemini-timeout %s (must be >= 0)", c.GeminiTimeout)
 	}
+	if c.DecisionTimeout < 0 {
+		return fmt.Errorf("invalid --decision-timeout %s (must be >= 0)", c.DecisionTimeout)
+	}
+	if c.ThresholdWarning < 0 || c.ThresholdWarning > 1 {
+		return fmt.Errorf("invalid --threshold-warning %v (must be in [0,1])", c.ThresholdWarning)
+	}
+	if c.ThresholdCritical < 0 || c.ThresholdCritical > 1 {
+		return fmt.Errorf("invalid --threshold-critical %v (must be in [0,1])", c.ThresholdCritical)
+	}
+	if c.ThresholdWarning > c.ThresholdCritical {
+		return fmt.Errorf("invalid thresholds: --threshold-warning %v must be <= --threshold-critical %v", c.ThresholdWarning, c.ThresholdCritical)
+	}
+	if strings.TrimSpace(c.XRayServer) == "" {
+		c.XRayServer = "xray"
+	}
 	seen := make(map[string]struct{}, len(c.MCPServers))
 	for _, s := range c.MCPServers {
 		if _, ok := seen[s.Name]; ok {
@@ -162,4 +207,18 @@ func ParseLogLevel(level string) error {
 	default:
 		return fmt.Errorf("invalid --log-level %q (want trace, debug, info, warn, or error)", level)
 	}
+}
+
+// XRayConfigured reports whether --xray-server matches a configured --mcp-server.
+func (c Config) XRayConfigured() bool {
+	name := strings.TrimSpace(c.XRayServer)
+	if name == "" {
+		name = "xray"
+	}
+	for _, s := range c.MCPServers {
+		if s.Name == name {
+			return true
+		}
+	}
+	return false
 }

@@ -31,6 +31,8 @@ type ToolInfo struct {
 	Server      string
 	Name        string
 	Description string
+	// InputSchema is the tool's JSON Schema (if the server advertised one).
+	InputSchema any
 }
 
 type conn struct {
@@ -102,7 +104,7 @@ func (m *Manager) connectOne(ctx context.Context, client *mcp.Client, spec Serve
 			continue
 		}
 		names = append(names, t.Name)
-		out = append(out, ToolInfo{Server: spec.Name, Name: t.Name, Description: t.Description})
+		out = append(out, ToolInfo{Server: spec.Name, Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 	}
 	m.mu.Lock()
 	if prev, ok := m.conns[spec.Name]; ok {
@@ -231,6 +233,17 @@ func (m *Manager) Servers() []string {
 		names = append(names, name)
 	}
 	return names
+}
+
+// HasServer reports whether a named server is connected. Nil-safe.
+func (m *Manager) HasServer(name string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	c, ok := m.conns[name]
+	return ok && c != nil && c.session != nil
 }
 
 // Close ends every session. Nil-safe.

@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/triageagent-dev/alwayson/internal/analyzer"
 	"github.com/triageagent-dev/alwayson/internal/config"
 	"github.com/triageagent-dev/alwayson/internal/controller"
 	"github.com/triageagent-dev/alwayson/internal/gemini"
@@ -16,6 +17,7 @@ import (
 	mcpclient "github.com/triageagent-dev/alwayson/internal/mcp/client"
 	mcpserver "github.com/triageagent-dev/alwayson/internal/mcp/server"
 	"github.com/triageagent-dev/alwayson/internal/version"
+	"github.com/triageagent-dev/alwayson/internal/xray"
 )
 
 func main() {
@@ -121,15 +123,75 @@ func run() error {
 		}
 	}
 
+	workspace := cfg.Workspace
+	if workspace == "" {
+		workspace = cluster.Context
+	}
+
+	var warningHandler controller.WarningHandler
+	xrayName := cfg.XRayServer
+	if xrayName == "" {
+		xrayName = "xray"
+	}
+	xrayConfigured := cfg.XRayConfigured()
+	xrayConnected := mcpMgr != nil && mcpMgr.HasServer(xrayName)
+	decisionsOn := cfg.DecisionsSeverity && cfg.Gemini && gem != nil
+	pipelineOn := xrayConfigured && xrayConnected
+
+	log.Info().
+		Bool("pipeline", pipelineOn).
+		Bool("xrayConfigured", xrayConfigured).
+		Bool("xrayConnected", xrayConnected).
+		Str("xrayServer", xrayName).
+		Str("xrayMap", cfg.XRayMap).
+		Str("xrayMemoryMap", cfg.XRayMemoryMap).
+		Str("workspace", workspace).
+		Bool("decisions.severity", decisionsOn).
+		Bool("decisions.flag", cfg.DecisionsSeverity).
+		Bool("gemini", cfg.Gemini).
+		Float64("thresholdWarning", cfg.ThresholdWarning).
+		Float64("thresholdCritical", cfg.ThresholdCritical).
+		Dur("decisionTimeout", cfg.DecisionTimeout).
+		Msg("event pipeline")
+
+	var an *analyzer.Analyzer
+	if pipelineOn {
+		xr := xray.New(mcpMgr, xrayName, log).WithMap(cfg.XRayMap).WithMemoryMap(cfg.XRayMemoryMap)
+		if err := xr.DiscoverTools(ctx); err != nil {
+			log.Warn().Err(err).Str("server", xrayName).Msg("x-ray tool schema discovery failed; using documented argument names")
+		}
+		var decider analyzer.Decider
+		if decisionsOn {
+			decider = &analyzer.GeminiDecider{Client: gem}
+		} else if cfg.DecisionsSeverity && !cfg.Gemini {
+			log.Info().Msg("decisions.severity is on but --gemini is off; starting severity will be kept")
+		}
+		an = analyzer.New(analyzer.Options{
+			Memory:            analyzer.Adapter{Client: xr},
+			Decider:           decider,
+			Workspace:         workspace,
+			ThresholdWarning:  cfg.ThresholdWarning,
+			ThresholdCritical: cfg.ThresholdCritical,
+			DecisionsEnabled:  decisionsOn,
+			DecisionTimeout:   cfg.DecisionTimeout,
+		}, log)
+		an.Start(ctx)
+		defer an.Stop()
+		warningHandler = an
+	} else if xrayConfigured && !xrayConnected {
+		log.Warn().Str("server", xrayName).Msg("x-ray is configured but not connected; ingest disabled, logging only")
+	}
+
 	ctrl := controller.New(client, controller.Options{
-		Namespace:    cfg.Namespace,
-		Resync:       cfg.Resync,
-		SkipInfo:     cfg.SkipInfo,
-		Dedup:        cfg.Dedup,
-		DedupWindow:  cfg.DedupWindow,
-		DedupMaxKeys: cfg.DedupMaxKeys,
-		Gemini:       gem,
-		MCP:          mcpMgr,
+		Namespace:      cfg.Namespace,
+		Resync:         cfg.Resync,
+		SkipInfo:       cfg.SkipInfo,
+		Dedup:          cfg.Dedup,
+		DedupWindow:    cfg.DedupWindow,
+		DedupMaxKeys:   cfg.DedupMaxKeys,
+		Gemini:         gem,
+		MCP:            mcpMgr,
+		WarningHandler: warningHandler,
 	}, log)
 
 	return ctrl.Run(ctx)
