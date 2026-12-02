@@ -1,6 +1,6 @@
 # alwayson
 
-alwayson is a Kubernetes Events controller that turns cluster Warnings into issues, remembers them in [x-ray](https://github.com/triageagent-dev), and keeps a live view of the workspace.
+alwayson is a Kubernetes Events controller that turns cluster Warnings into issues, remembers them in [x-ray](https://github.com/triageagent-dev/x-ray), and keeps a live view of the workspace.
 
 It watches `events.k8s.io/v1` Events, matches them to services in an x-ray service map, opens issues, and asks Gemini (`gemini-decision-1` via the Decisions API) to confirm or adjust severity. A reflection loop reviews the workspace on a schedule and whenever issue status changes. The same process serves an MCP server and a read-only web UI: service graph, events, issues, usage, chat (Gemini 3 Flash), and voice (Gemini 3.8 Live). Per-model usage caps are enforced and persisted in x-ray memory.
 
@@ -11,7 +11,7 @@ Configuration is flags-only. Logs go through [zerolog](https://github.com/rs/zer
 - Go 1.27 or later
 - A kubeconfig context that can reach the target cluster, or an in-cluster ServiceAccount
 - For decisions, reflection, chat and voice: Gemini auth (`GEMINI_API_KEY` or application-default credentials)
-- For ingest, memory and the service graph: an x-ray MCP server
+- For ingest, memory and the service graph: a running [x-ray](https://github.com/triageagent-dev/x-ray) MCP server
 
 ## Build
 
