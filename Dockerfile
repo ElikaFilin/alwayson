@@ -5,7 +5,7 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -o /alwayson ./cmd/alwayson
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /alwayson ./cmd/alwayson
 
 FROM gcr.io/distroless/static:nonroot
 COPY --from=build /alwayson /alwayson

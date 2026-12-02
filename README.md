@@ -17,10 +17,12 @@ Configuration is flags-only. Logs go through [zerolog](https://github.com/rs/zer
 
 ```bash
 make tidy
-make build          # writes bin/alwayson
+make build          # writes a trimmed, stripped bin/alwayson
 make test
 make vet
 ```
+
+`make build` uses `-trimpath -ldflags="-s -w"` so the binary is about a third smaller, with no change in behaviour. To keep symbols: `make build LDFLAGS='-X github.com/triageagent-dev/alwayson/internal/version.Version=dev'`.
 
 Run `./bin/alwayson`, not `cmd/alwayson/alwayson` (that path is a stale local binary and is not built by `make`).
 
