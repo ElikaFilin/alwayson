@@ -24,3 +24,20 @@ go.work.sum
 *.swp
 *~
 .DS_Store
+
+# Stale binary that was once committed next to main.go
+/cmd/alwayson/alwayson
+
+# Logs and local env (never commit secrets)
+*.log
+.env
+.env.*
+*.pem
+
+# Node (UI tests use plain ES modules; no install is required)
+node_modules/
+npm-debug.log*
+
+# Local kube / credential material if dropped in the tree
+*.kubeconfig
+kubeconfig
