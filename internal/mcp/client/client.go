@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ type ServerSpec struct {
 	URL     string   // Streamable HTTP endpoint, if set
 	Command []string // stdio command, if set
 	Headers http.Header
+	Env     map[string]string // extra env for a stdio command (not logged)
 }
 
 // ToolInfo is a tool advertised by a connected server.
@@ -127,6 +129,15 @@ func (m *Manager) connectOne(ctx context.Context, client *mcp.Client, spec Serve
 func transportFor(spec ServerSpec) (mcp.Transport, error) {
 	if len(spec.Command) > 0 {
 		cmd := exec.Command(spec.Command[0], spec.Command[1:]...)
+		if len(spec.Env) > 0 {
+			cmd.Env = os.Environ()
+			for k, v := range spec.Env {
+				if k == "" {
+					continue
+				}
+				cmd.Env = append(cmd.Env, k+"="+v)
+			}
+		}
 		return &mcp.CommandTransport{Command: cmd}, nil
 	}
 	if spec.URL == "" {

@@ -13,6 +13,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/triageagent-dev/alwayson/internal/analyzer"
 	"github.com/triageagent-dev/alwayson/internal/issue"
+	mcpserver "github.com/triageagent-dev/alwayson/internal/mcp/server"
 	"github.com/triageagent-dev/alwayson/internal/observe"
 	"github.com/triageagent-dev/alwayson/internal/rules"
 )
@@ -657,7 +658,10 @@ func (p *passRun) dispatch(ctx context.Context, c ToolCall) (map[string]any, err
 		}
 		return map[string]any{"rules": toAnyList(list), "enabled": r.cfg.RulesEnabled}, nil
 	default:
-		return nil, fmt.Errorf("unknown tool %q", c.Name)
+		if r.d.Tools == nil || !mcpserver.AllowReadOnly(c.Name) {
+			return nil, fmt.Errorf("unknown tool %q", c.Name)
+		}
+		return r.d.Tools.Call(ctx, c.Name, c.Args)
 	}
 }
 

@@ -261,7 +261,15 @@ func run() error {
 	}
 	if reflectionOn {
 		sources.Health = health
-		if err := startReflection(ctx, cfg, log, gem, xr, sources, store, evbuf, ruleStore, health, workspace); err != nil {
+	}
+	tools := mcpserver.NewGateway(mcpserver.NewInternal(sources, log), mcpMgr, mcpserver.GatewayOptions{
+		Skip:        []string{xrayName},
+		AllowOwners: []string{"triageagent-dev"},
+		KubeContext: cluster.Context,
+		Log:         log,
+	})
+	if reflectionOn {
+		if err := startReflection(ctx, cfg, log, gem, xr, sources, store, evbuf, ruleStore, health, workspace, tools); err != nil {
 			return err
 		}
 	}
@@ -270,7 +278,7 @@ func run() error {
 		info := version.Current(cluster.Context, cluster.Server)
 		srv := mcpserver.New(cfg.MCPListen, info, log, sources)
 		if cfg.UI {
-			srv.Handle("/", newUI(ctx, cfg, log, gem, xr, srv, sources, store, workspace, tracker))
+			srv.Handle("/", newUI(ctx, cfg, log, gem, xr, srv, sources, store, workspace, tracker, tools))
 		}
 		if err := srv.Start(ctx); err != nil {
 			return fmt.Errorf("mcp listen %s: %w", cfg.MCPListen, err)
@@ -297,8 +305,10 @@ func run() error {
 // chat on --chat-model and voice on the Live model (both need --gemini), with
 // the chat/voice system prompt from x-ray memory.
 func newUI(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemini.Client, xr *xray.Client,
-	srv *mcpserver.Server, sources mcpserver.Sources, store *issue.Store, workspace string, tracker *usage.Tracker) http.Handler {
-	tools := srv.Internal()
+	srv *mcpserver.Server, sources mcpserver.Sources, store *issue.Store, workspace string, tracker *usage.Tracker, tools mcpserver.ToolRunner) http.Handler {
+	if tools == nil {
+		tools = srv.Internal()
+	}
 	opts := ui.Options{
 		Tools:       tools,
 		Services:    sources.Services,
@@ -376,7 +386,7 @@ func gateOrNil(s *rules.Store) analyzer.EventGate {
 // memory (optionally seeded once from a file), the in-process tools, the
 // Gemini reflection model, predictions, and the announcer.
 func startReflection(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemini.Client, xr *xray.Client,
-	sources mcpserver.Sources, store *issue.Store, evbuf *observe.EventBuffer, ruleStore *rules.Store, health *reflection.HealthStore, workspace string) error {
+	sources mcpserver.Sources, store *issue.Store, evbuf *observe.EventBuffer, ruleStore *rules.Store, health *reflection.HealthStore, workspace string, tools mcpserver.ToolRunner) error {
 	prompt := &reflection.PromptLoader{Mem: xr, Key: cfg.ReflectionPromptKey, QN: cfg.ReflectionPromptQN, TTL: cfg.ReflectionPromptTTL, Log: log}
 	lctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	_, perr := prompt.Load(lctx)
@@ -422,7 +432,7 @@ func startReflection(ctx context.Context, cfg config.Config, log zerolog.Logger,
 	}, reflection.Deps{
 		LLM:         llm.Gemini{Client: gem, Timeout: cfg.ReflectionCallTimeout, Log: log, Name: "reflection"},
 		Memory:      xr,
-		Tools:       mcpserver.NewInternal(sources, log),
+		Tools:       tools,
 		Prompt:      prompt,
 		Issues:      store,
 		Events:      evbuf,

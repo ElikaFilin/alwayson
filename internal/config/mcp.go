@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"strings"
 	"unicode"
 
@@ -145,12 +146,38 @@ func (c Config) MCPClientSpecs() []mcpclient.ServerSpec {
 				h.Set("Authorization", "Bearer "+tok)
 			}
 		}
-		specs = append(specs, mcpclient.ServerSpec{
+		spec := mcpclient.ServerSpec{
 			Name:    s.Name,
 			URL:     s.URL,
 			Command: append([]string(nil), s.Command...),
 			Headers: h,
-		})
+		}
+		if len(s.Command) > 0 && isGitHubMCP(s.Name) {
+			if os.Getenv("GITHUB_PERSONAL_ACCESS_TOKEN") == "" {
+				if tok, err := ghAuthToken(); err == nil && tok != "" {
+					spec.Env = map[string]string{"GITHUB_PERSONAL_ACCESS_TOKEN": tok}
+				}
+			}
+		}
+		specs = append(specs, spec)
 	}
 	return specs
+}
+
+func isGitHubMCP(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "github", "gh":
+		return true
+	default:
+		return false
+	}
+}
+
+// ghAuthToken reads a token from the local gh login. The token is never logged.
+func ghAuthToken() (string, error) {
+	out, err := exec.Command("gh", "auth", "token").Output()
+	if err != nil {
+		return "", fmt.Errorf("gh auth token failed")
+	}
+	return strings.TrimSpace(string(out)), nil
 }

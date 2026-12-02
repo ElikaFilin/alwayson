@@ -180,7 +180,10 @@ func (e *Engine) dispatch(ctx context.Context, name string, args map[string]any)
 		}
 		return map[string]any{"notes": notesOut(notes)}, nil
 	default:
-		return nil, fmt.Errorf("unknown or non-read-only tool %q", name)
+		if e.Tools == nil || !mcpserver.AllowReadOnly(name) {
+			return nil, fmt.Errorf("unknown or non-read-only tool %q", name)
+		}
+		return e.Tools.Call(ctx, name, args)
 	}
 }
 
