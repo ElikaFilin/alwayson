@@ -51,6 +51,7 @@ Do not point this agent at a production cluster unless you explicitly mean to.
 
 ## Docs and skills
 
+- [docs/always-on.html](docs/always-on.html) — how this agent was built, as a slide-style chat replay (open in a browser)
 - [docs/flags.md](docs/flags.md) — complete flag reference
 - [docs/ui-conventions.md](docs/ui-conventions.md) — plain ES-module UI rules
 - [docs/reflection-system-prompt.md](docs/reflection-system-prompt.md) and [docs/chat-system-prompt.md](docs/chat-system-prompt.md) — seed prompts
