@@ -1,6 +1,10 @@
-# CLAUDE.md
+# alwayson contributor guide
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This is the shared source of repository guidance for contributors and automated development tools. Keep repository-specific instructions here instead of adding tool-specific instruction files.
+
+## Git commits
+
+- Describe the change without generated-by notices, tool links, or automated-agent co-author trailers.
 
 ## What this is
 
