@@ -54,6 +54,18 @@ export function mountChat(root, config, hooks = {}) {
     return m;
   };
   const note = (text) => add('note', text);
+  const activity = (text) => {
+    const label = el('span', { class: 'chat-activity-label' }, text);
+    const node = el('div', { class: 'msg note chat-activity', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' },
+      el('span', { class: 'chat-activity-spinner', 'aria-hidden': 'true' }), label);
+    log.append(node);
+    log.scrollTop = log.scrollHeight;
+    return { node, label };
+  };
+  const updateActivity = (pending, text) => {
+    pending.label.textContent = text;
+    log.scrollTop = log.scrollHeight;
+  };
 
   function addModel(text) {
     const m = el('div', { class: 'msg model' });
@@ -71,7 +83,9 @@ export function mountChat(root, config, hooks = {}) {
   function syncSend() {
     const empty = !input.value.trim();
     sendBtn.disabled = !config.chat || busy || empty;
-    sendBtn.setAttribute('title', !config.chat ? 'Chat is off' : (empty ? 'Type a message to send' : 'Send message'));
+    sendBtn.classList.toggle('is-loading', busy);
+    sendBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
+    sendBtn.setAttribute('title', !config.chat ? 'Chat is off' : (busy ? 'Waiting for reply' : (empty ? 'Type a message to send' : 'Send message')));
     sendBtn.setAttribute('aria-label', sendBtn.getAttribute('title'));
   }
   syncSend();
@@ -82,16 +96,16 @@ export function mountChat(root, config, hooks = {}) {
     busy = true; syncSend(); input.value = '';
     history.push({ role: 'user', text });
     add('user', text);
-    const pending = note('thinking…');
+    const pending = activity('Thinking…');
     let answer = '';
     let modelMsg = null;
     try {
       await streamChat(history, (ev) => {
-        if (ev.type === 'tool') pending.textContent = `calling ${ev.tool}…`;
+        if (ev.type === 'tool') updateActivity(pending, toolActivity(ev.tool));
         else if (ev.type === 'text') {
           answer += ev.text;
           if (!modelMsg) {
-            pending.remove();
+            pending.node.remove();
             modelMsg = addModel(answer);
           } else {
             updateModel(modelMsg, answer);
@@ -101,9 +115,8 @@ export function mountChat(root, config, hooks = {}) {
     } catch (e) {
       note(`error: ${e.message}`);
     }
-    if (pending.isConnected) pending.remove();
+    if (pending.node.isConnected) pending.node.remove();
     if (answer) history.push({ role: 'model', text: answer });
-    else if (!modelMsg) { /* keep the thinking note already removed */ }
     busy = false; syncSend();
     input.focus();
   }
@@ -150,6 +163,20 @@ export function mountChat(root, config, hooks = {}) {
     });
     try { await voice.start(); } catch (e) { note(`voice: ${e.message}`); voice?.stop(); }
   });
+}
+
+function toolActivity(tool) {
+  const labels = {
+    get_issues: 'Checking open issues…',
+    get_events: 'Checking recent Kubernetes events…',
+    get_services: 'Looking up services…',
+    get_health: 'Checking cluster health…',
+    get_dependencies: 'Checking service dependencies…',
+    get_usage: 'Checking model usage…',
+    recall_memory: 'Looking up saved context…',
+    search_memory: 'Searching saved context…',
+  };
+  return labels[tool] || (tool ? `Using ${tool}…` : 'Using a tool…');
 }
 
 function iconButton(kind, label, icon) {
