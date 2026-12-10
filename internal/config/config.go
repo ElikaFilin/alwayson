@@ -3,10 +3,18 @@ package config
 import (
 	"flag"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/triageagent-dev/alwayson/internal/usage"
+)
+
+const (
+	// ChatProviderGemini uses Gemini GenerateContent for UI text chat.
+	ChatProviderGemini = "gemini"
+	// ChatProviderOllama uses a local Ollama model for UI text chat.
+	ChatProviderOllama = "ollama"
 )
 
 // Config holds process flags for alwayson.
@@ -69,7 +77,10 @@ type Config struct {
 	ReflectionPredictions     string
 
 	UI             bool
+	ChatProvider   string
 	ChatModel      string
+	OllamaURL      string
+	OllamaModel    string
 	ChatTimeout    time.Duration
 	ChatPromptKey  string
 	ChatPromptSeed string
@@ -129,7 +140,10 @@ func Default() Config {
 		ReflectionPredictions:     "xray",
 
 		UI:            true,
+		ChatProvider:  ChatProviderGemini,
 		ChatModel:     "gemini-3-flash-preview",
+		OllamaURL:     "http://127.0.0.1:11434",
+		OllamaModel:   "qwen3:8b",
 		ChatTimeout:   2 * time.Minute,
 		ChatPromptKey: "chat-system-prompt",
 
@@ -254,8 +268,14 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 
 	fs.BoolVar(&c.UI, "ui", c.UI,
 		"Serve the web UI (service graph, events, issues, health, chat, voice) at / on the --mcp-listen server. On by default; needs --mcp-listen.")
+	fs.StringVar(&c.ChatProvider, "chat-provider", c.ChatProvider,
+		"Provider for UI text chat: gemini (default) or ollama. Ollama chat does not require --gemini; voice remains Gemini-only.")
 	fs.StringVar(&c.ChatModel, "chat-model", c.ChatModel,
-		"Gemini model for the UI chat (Models.GenerateContent with tool calling). Default gemini-3-flash-preview (Gemini 3 Flash).")
+		"Gemini model for UI text chat (Models.GenerateContent with tool calling). Used with --chat-provider=gemini.")
+	fs.StringVar(&c.OllamaURL, "ollama-url", c.OllamaURL,
+		"Base URL for the Ollama API used by --chat-provider=ollama. Default http://127.0.0.1:11434.")
+	fs.StringVar(&c.OllamaModel, "ollama-model", c.OllamaModel,
+		"Local Ollama model for UI text chat when --chat-provider=ollama. Default qwen3:8b.")
 	fs.DurationVar(&c.ChatTimeout, "chat-timeout", c.ChatTimeout,
 		"Timeout for one chat model turn (default 2m). A whole chat request gets twice that.")
 	fs.StringVar(&c.ChatPromptKey, "chat-prompt-key", c.ChatPromptKey,
@@ -326,6 +346,23 @@ func (c *Config) Validate() error {
 	}
 	if c.GeminiTimeout < 0 {
 		return fmt.Errorf("invalid --gemini-timeout %s (must be >= 0)", c.GeminiTimeout)
+	}
+	c.ChatProvider = strings.ToLower(strings.TrimSpace(c.ChatProvider))
+	switch c.ChatProvider {
+	case ChatProviderGemini:
+		if strings.TrimSpace(c.ChatModel) == "" {
+			return fmt.Errorf("--chat-model must be non-empty when --chat-provider=gemini")
+		}
+	case ChatProviderOllama:
+		if strings.TrimSpace(c.OllamaModel) == "" {
+			return fmt.Errorf("--ollama-model must be non-empty when --chat-provider=ollama")
+		}
+		u, err := url.ParseRequestURI(strings.TrimSpace(c.OllamaURL))
+		if err != nil || u.Scheme == "" || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("invalid --ollama-url %q (want an http:// or https:// URL)", c.OllamaURL)
+		}
+	default:
+		return fmt.Errorf("invalid --chat-provider %q (want gemini or ollama)", c.ChatProvider)
 	}
 	if c.DecisionTimeout < 0 {
 		return fmt.Errorf("invalid --decision-timeout %s (must be >= 0)", c.DecisionTimeout)
@@ -415,6 +452,27 @@ func (c *Config) Validate() error {
 		allowSeen[key] = struct{}{}
 	}
 	return nil
+}
+
+// ActiveChatModel returns the model name sent to the configured text-chat provider.
+func (c Config) ActiveChatModel() string {
+	if strings.EqualFold(c.ChatProvider, ChatProviderOllama) {
+		return localOllamaModel(c.OllamaModel)
+	}
+	return strings.TrimSpace(c.ChatModel)
+}
+
+// ChatUsageModel keeps local Ollama usage separate from similarly named remote models.
+func (c Config) ChatUsageModel() string {
+	if strings.EqualFold(c.ChatProvider, ChatProviderOllama) {
+		return "ollama/" + localOllamaModel(c.OllamaModel)
+	}
+	return c.ActiveChatModel()
+}
+
+func localOllamaModel(model string) string {
+	model = strings.TrimSpace(model)
+	return strings.TrimPrefix(model, "ollama/")
 }
 
 // AllowToolsFor returns the --mcp-allow-tools patterns keyed by lower-cased

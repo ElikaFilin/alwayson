@@ -1,11 +1,11 @@
 // Package llm is the small model-call surface shared by the reflection loop
-// and the UI chat: a turn-based request with function declarations, and a
-// Gemini implementation on Models.GenerateContent.
+// and the UI chat: a turn-based request with function declarations, and
+// provider implementations for Gemini and Ollama.
 package llm
 
 import "context"
 
-// LLM is the model surface. Gemini implements it; tests use a scripted fake.
+// LLM is the model surface. Gemini and Ollama implement it; tests use a scripted fake.
 type LLM interface {
 	Generate(ctx context.Context, req Request) (Response, error)
 }

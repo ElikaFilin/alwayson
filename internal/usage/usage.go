@@ -1,4 +1,4 @@
-// Package usage tracks per-model and per-component Gemini usage, enforces
+// Package usage tracks per-model and per-component language-model usage, enforces
 // caps, and persists daily (and hourly) buckets to x-ray memory so daily
 // limits survive a restart. Minute windows stay in memory only.
 package usage

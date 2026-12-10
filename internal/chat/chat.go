@@ -1,4 +1,4 @@
-// Package chat is the UI chat and voice assistant: a Gemini model with
+// Package chat is the UI chat and voice assistant: a language model with
 // function calling over the agent's internal tools (get_issues, get_events,
 // get_services, get_health, get_dependencies, get_usage), x-ray memory search,
 // and the upstream MCP tools allowed by --mcp-allow-tools.
@@ -192,7 +192,7 @@ func (e *Engine) dispatch(ctx context.Context, name string, args map[string]any)
 // emit receives tool and text events; the final event is done or error.
 func (e *Engine) Run(ctx context.Context, history []Message, emit func(Event)) error {
 	if e.LLM == nil {
-		err := fmt.Errorf("chat model is not configured (start with --gemini)")
+		err := fmt.Errorf("chat model is not configured (enable Gemini or set --chat-provider=ollama)")
 		emit(Event{Type: "error", Text: err.Error()})
 		return err
 	}

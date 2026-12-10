@@ -47,6 +47,12 @@ func TestDefaultFlags(t *testing.T) {
 	if c.GeminiTimeout != 30*time.Second {
 		t.Fatalf("GeminiTimeout default = %s, want 30s", c.GeminiTimeout)
 	}
+	if c.ChatProvider != ChatProviderGemini || c.ChatModel != "gemini-3-flash-preview" {
+		t.Fatalf("chat defaults: provider=%q model=%q", c.ChatProvider, c.ChatModel)
+	}
+	if c.OllamaURL != "http://127.0.0.1:11434" || c.OllamaModel != "qwen3:8b" {
+		t.Fatalf("ollama defaults: url=%q model=%q", c.OllamaURL, c.OllamaModel)
+	}
 	if len(c.MCPServers) != 0 || len(c.MCPHeaders) != 0 || c.MCPListen != "" {
 		t.Fatalf("mcp defaults: servers=%v headers=%v listen=%q", c.MCPServers, c.MCPHeaders, c.MCPListen)
 	}
@@ -102,6 +108,9 @@ func TestParseFlags(t *testing.T) {
 		"--gemini-fast-model=gemini-3.5-flash-lite",
 		"--gemini-live-model=gemini-3.8-live",
 		"--gemini-timeout=15s",
+		"--chat-provider=ollama",
+		"--ollama-url=http://localhost:11435",
+		"--ollama-model=qwen3:4b",
 		"--mcp-server=github=https://api.example/mcp",
 		"--mcp-server=local=http://127.0.0.1:8090",
 		"--mcp-server=stdio=cmd:npx -y demo-server",
@@ -153,6 +162,16 @@ func TestParseFlags(t *testing.T) {
 	}
 	if c.GeminiTimeout != 15*time.Second {
 		t.Fatalf("GeminiTimeout = %s, want 15s", c.GeminiTimeout)
+	}
+	if c.ChatProvider != ChatProviderOllama || c.ActiveChatModel() != "qwen3:4b" || c.ChatUsageModel() != "ollama/qwen3:4b" {
+		t.Fatalf("ollama chat flags: provider=%q model=%q usage=%q", c.ChatProvider, c.ActiveChatModel(), c.ChatUsageModel())
+	}
+	if c.OllamaURL != "http://localhost:11435" {
+		t.Fatalf("OllamaURL = %q", c.OllamaURL)
+	}
+	c.OllamaModel = "ollama/qwen3:4b"
+	if c.ActiveChatModel() != "qwen3:4b" || c.ChatUsageModel() != "ollama/qwen3:4b" {
+		t.Fatalf("normalized Ollama model: active=%q usage=%q", c.ActiveChatModel(), c.ChatUsageModel())
 	}
 	if c.MCPListen != ":8090" {
 		t.Fatalf("MCPListen = %q, want :8090", c.MCPListen)
@@ -225,6 +244,23 @@ func TestValidateRejectsBadValues(t *testing.T) {
 	c.GeminiAuth = "oauth"
 	if err := c.Validate(); err == nil {
 		t.Fatal("expected invalid gemini-auth to fail")
+	}
+	c = Default()
+	c.ChatProvider = "remote"
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected invalid chat-provider to fail")
+	}
+	c = Default()
+	c.ChatProvider = ChatProviderOllama
+	c.OllamaURL = "not-a-url"
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected invalid ollama URL to fail")
+	}
+	c = Default()
+	c.ChatProvider = ChatProviderOllama
+	c.OllamaModel = " "
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected empty ollama model to fail")
 	}
 	c = Default()
 	c.ThresholdWarning = 0.8

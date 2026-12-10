@@ -437,7 +437,7 @@ type chatRequest struct {
 // tool call), text (the answer), done, or error.
 func (o Options) chat(w http.ResponseWriter, r *http.Request) {
 	if o.Chat == nil || o.Chat.LLM == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "chat is disabled (start with --gemini)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "chat is disabled (enable Gemini or set --chat-provider=ollama)"})
 		return
 	}
 	var req chatRequest

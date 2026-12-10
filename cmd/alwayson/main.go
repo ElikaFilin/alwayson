@@ -227,6 +227,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if cfg.ChatProvider == config.ChatProviderOllama {
+		if _, explicit := prices[cfg.ChatUsageModel()]; !explicit {
+			prices[cfg.ChatUsageModel()] = usage.Price{}
+		}
+	}
 	var mem usage.Memory
 	if xr != nil {
 		mem = xr
@@ -302,20 +307,21 @@ func run() error {
 }
 
 // newUI builds the web UI handler: JSON views over the in-process MCP tools,
-// chat on --chat-model and voice on the Live model (both need --gemini), with
-// the chat/voice system prompt from x-ray memory.
+// text chat through the selected provider, and Gemini Live voice when Gemini
+// is configured. The chat/voice system prompt is loaded from x-ray memory.
 func newUI(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemini.Client, xr *xray.Client,
 	srv *mcpserver.Server, sources mcpserver.Sources, store *issue.Store, workspace string, tracker *usage.Tracker, tools mcpserver.ToolRunner) http.Handler {
 	if tools == nil {
 		tools = srv.Internal()
 	}
+	chatModel := cfg.ActiveChatModel()
 	opts := ui.Options{
 		Tools:       tools,
 		Services:    sources.Services,
 		Catalog:     sources.Services,
 		Events:      sources.Events,
 		Issues:      store,
-		ChatModel:   cfg.ChatModel,
+		ChatModel:   chatModel,
 		ChatTimeout: 2 * cfg.ChatTimeout,
 		VoiceModel:  firstNonEmpty(cfg.VoiceModel, cfg.GeminiLiveModel),
 		Usage:       tracker,
@@ -323,7 +329,7 @@ func newUI(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemi
 		Version:     version.Version,
 		Log:         log,
 	}
-	engine := &chat.Engine{Model: cfg.ChatModel, Tools: tools, Log: log}
+	engine := &chat.Engine{Model: chatModel, Tools: tools, Log: log}
 	if xr != nil {
 		engine.Memory = xr
 		loader := &prompt.Loader{Mem: xr, Key: cfg.ChatPromptKey, TTL: cfg.ReflectionPromptTTL, Log: log}
@@ -332,17 +338,29 @@ func newUI(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemi
 			seedChatPrompt(ctx, cfg, log, xr, loader)
 		}
 	}
+	switch cfg.ChatProvider {
+	case config.ChatProviderOllama:
+		engine.LLM = llm.Ollama{
+			BaseURL:    cfg.OllamaURL,
+			Timeout:    cfg.ChatTimeout,
+			Log:        log,
+			Name:       "chat",
+			Tracker:    tracker,
+			UsageModel: cfg.ChatUsageModel(),
+		}
+	case config.ChatProviderGemini:
+		if cfg.Gemini && gem != nil {
+			engine.LLM = llm.Gemini{Client: gem, Timeout: cfg.ChatTimeout, Log: log, Name: "chat"}
+		}
+	}
+	opts.Chat = engine
 	if cfg.Gemini && gem != nil {
-		engine.LLM = llm.Gemini{Client: gem, Timeout: cfg.ChatTimeout, Log: log, Name: "chat"}
-		opts.Chat = engine
 		model := opts.VoiceModel
 		opts.Live = func(ctx context.Context, lc *genai.LiveConnectConfig) (ui.LiveSession, error) {
 			return gem.ConnectLiveModel(ctx, model, lc)
 		}
-	} else {
-		opts.Chat = engine // tools for the views; chat/voice report disabled
 	}
-	log.Info().Str("component", "ui").Str("listen", cfg.MCPListen).Bool("chat", engine.LLM != nil).Str("chat_model", cfg.ChatModel).
+	log.Info().Str("component", "ui").Str("listen", cfg.MCPListen).Str("chat_provider", cfg.ChatProvider).Bool("chat", engine.LLM != nil).Str("chat_model", chatModel).
 		Bool("voice", opts.Live != nil).Str("voice_model", opts.VoiceModel).Str("prompt_key", cfg.ChatPromptKey).Msg("web UI enabled")
 	return ui.Handler(opts)
 }

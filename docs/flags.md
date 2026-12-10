@@ -12,7 +12,8 @@ Environment variables used by some flags (set them in the shell, never in the re
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--burst` | `100` | Burst size for API server rate limiting. |
-| `--chat-model` | `gemini-3-flash-preview` | Gemini model for the UI chat (Models.GenerateContent with tool calling). Default gemini-3-flash-preview (Gemini 3 Flash). |
+| `--chat-model` | `gemini-3-flash-preview` | Gemini model for UI text chat (Models.GenerateContent with tool calling). Used with `--chat-provider=gemini`. |
+| `--chat-provider` | `gemini` | Provider for UI text chat: `gemini` (default) or `ollama`. Ollama chat does not require `--gemini`; voice remains Gemini-only. |
 | `--chat-prompt-key` | `chat-system-prompt` | Name of the chat/voice system prompt in x-ray memory: type=prompt, memory_key=prompt:<key> in --xray-memory-map. Default chat-system-prompt. If missing, a short built-in prompt is used. |
 | `--chat-prompt-seed` | (empty) | Local file that is the chat system prompt. On every start it is saved into x-ray memory under --chat-prompt-key, replacing the stored note when the text changed (unchanged text is skipped). Example: docs/chat-system-prompt.md. |
 | `--chat-timeout` | `2m0s` | Timeout for one chat model turn (default 2m). A whole chat request gets twice that. |
@@ -43,6 +44,8 @@ Environment variables used by some flags (set them in the shell, never in the re
 | `--model-limit` | (empty) | Per-model usage cap, repeatable. Format name=rpm:10,tpm:200000,rph:200,tph:1000000,rpd:500,tpd:2000000,vpd:30,cpd:2. 0 means unlimited. name=default or * changes the conservative built-in defaults applied to every model. |
 | `--model-price` | (empty) | Estimated USD rates, repeatable, for the cost cap and usage page. Format name=in:0.15,out:0.60,think:0.60,audio_min:0.01 (per 1M tokens / per voice minute). Estimates, not billed amounts. |
 | `--namespace` | (empty) | Namespace to watch. Empty (default) watches Events in all namespaces. |
+| `--ollama-model` | `qwen3:8b` | Local Ollama model for UI text chat when `--chat-provider=ollama`. |
+| `--ollama-url` | `http://127.0.0.1:11434` | Base URL for the Ollama API used by `--chat-provider=ollama`. |
 | `--qps` | `50` | Maximum queries per second to the API server. |
 | `--reflection` | `true` | Run the reflection loop (needs --gemini and the x-ray pipeline). On by default; --reflection=false disables it entirely. |
 | `--reflection-call-timeout` | `2m0s` | Timeout for one reflection model turn, bounded by the time left in the pass. Default 2m. Independent of --gemini-timeout (decision model). |

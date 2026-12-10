@@ -11,7 +11,7 @@ export function mountChat(root, config, hooks = {}) {
   const log = el('div', { class: 'log' });
   const status = el('span', { class: 'chat-status muted' });
   const input = el('textarea', {
-    placeholder: config.chat ? 'Ask about services, events, issues…' : 'Chat is off (start the agent with --gemini)',
+    placeholder: config.chat ? 'Ask about services, events, issues…' : 'Chat is off (enable a chat provider)',
     disabled: !config.chat,
     'aria-label': 'Message',
   });
