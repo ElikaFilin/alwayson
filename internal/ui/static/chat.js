@@ -56,14 +56,26 @@ export function mountChat(root, config, hooks = {}) {
   const note = (text) => add('note', text);
   const activity = (text) => {
     const label = el('span', { class: 'chat-activity-label' }, text);
+    const spinner = el('span', { class: 'chat-activity-spinner', 'aria-hidden': 'true' });
     const node = el('div', { class: 'msg note chat-activity', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' },
-      el('span', { class: 'chat-activity-spinner', 'aria-hidden': 'true' }), label);
+      spinner, label);
     log.append(node);
     log.scrollTop = log.scrollHeight;
-    return { node, label };
+    return { node, label, spinner, settled: false };
   };
   const updateActivity = (pending, text) => {
     pending.label.textContent = text;
+    log.scrollTop = log.scrollHeight;
+  };
+  const keepToolTrace = (pending, toolCalls) => {
+    if (pending.settled || !pending.node.isConnected || toolCalls.length === 0) return;
+    pending.settled = true;
+    pending.node.classList.replace('chat-activity', 'chat-tool-trace');
+    pending.node.removeAttribute('role');
+    pending.node.removeAttribute('aria-live');
+    pending.node.removeAttribute('aria-atomic');
+    pending.spinner.remove();
+    pending.label.textContent = `Tools requested: ${toolCalls.map(toolAction).join('; ')}`;
     log.scrollTop = log.scrollHeight;
   };
 
@@ -97,25 +109,35 @@ export function mountChat(root, config, hooks = {}) {
     history.push({ role: 'user', text });
     add('user', text);
     const pending = activity('Thinking…');
+    const toolCalls = [];
     let answer = '';
     let modelMsg = null;
     try {
       await streamChat(history, (ev) => {
-        if (ev.type === 'tool') updateActivity(pending, toolActivity(ev.tool));
+        if (ev.type === 'tool') {
+          toolCalls.push(ev.tool);
+          updateActivity(pending, toolActivity(ev.tool));
+        }
         else if (ev.type === 'text') {
           answer += ev.text;
           if (!modelMsg) {
-            pending.node.remove();
+            keepToolTrace(pending, toolCalls);
+            if (pending.node.isConnected && !pending.settled) pending.node.remove();
             modelMsg = addModel(answer);
           } else {
             updateModel(modelMsg, answer);
           }
-        } else if (ev.type === 'error') note(`error: ${ev.text}`);
+        } else if (ev.type === 'error') {
+          keepToolTrace(pending, toolCalls);
+          note(`error: ${ev.text}`);
+        }
       });
     } catch (e) {
+      keepToolTrace(pending, toolCalls);
       note(`error: ${e.message}`);
     }
-    if (pending.node.isConnected) pending.node.remove();
+    keepToolTrace(pending, toolCalls);
+    if (pending.node.isConnected && !pending.settled) pending.node.remove();
     if (answer) history.push({ role: 'model', text: answer });
     busy = false; syncSend();
     input.focus();
@@ -165,18 +187,22 @@ export function mountChat(root, config, hooks = {}) {
   });
 }
 
-function toolActivity(tool) {
-  const labels = {
-    get_issues: 'Checking open issues…',
-    get_events: 'Checking recent Kubernetes events…',
-    get_services: 'Looking up services…',
-    get_health: 'Checking cluster health…',
-    get_dependencies: 'Checking service dependencies…',
-    get_usage: 'Checking model usage…',
-    recall_memory: 'Looking up saved context…',
-    search_memory: 'Searching saved context…',
+function toolAction(tool) {
+  const actions = {
+    get_issues: 'Checking open issues',
+    get_events: 'Checking recent Kubernetes events',
+    get_services: 'Looking up services',
+    get_health: 'Checking cluster health',
+    get_dependencies: 'Checking service dependencies',
+    get_usage: 'Checking model usage',
+    recall_memory: 'Looking up saved context',
+    search_memory: 'Searching saved context',
   };
-  return labels[tool] || (tool ? `Using ${tool}…` : 'Using a tool…');
+  return actions[tool] || (tool ? `Using ${tool}` : 'Using a tool');
+}
+
+function toolActivity(tool) {
+  return `${toolAction(tool)}…`;
 }
 
 function iconButton(kind, label, icon) {

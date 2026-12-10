@@ -44,6 +44,10 @@ main { flex: 1; display: flex; min-height: 0; }
   width: 12px; height: 12px; flex: 0 0 12px; border: 2px solid #64748b;
   border-top-color: #e5e7eb; border-radius: 50%; animation: chat-spin .8s linear infinite;
 }
+.chat .chat-tool-trace {
+  align-self: flex-start; padding: 5px 8px; border-left: 2px solid #3a4659;
+  background: #171c23; color: #b8c1ce;
+}
 @keyframes chat-spin { to { transform: rotate(360deg); } }
 .chat form.chat-input, .chat form { display: flex; gap: 8px; padding: 10px; border-top: 1px solid var(--line); align-items: flex-end; }
 .chat textarea { flex: 1; resize: none; height: 54px; background: #141414; color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 8px 10px; font: inherit; }
