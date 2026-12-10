@@ -23,7 +23,7 @@
 //
 //	search_graph: {query, count, results:[{qn,kind,title,file,line,score,preview,repo,parent,blast,...}], note}
 //	get_graph_node: {qn,repo,kind,title,content,attrs,calls,called_by,imports,...}
-//	  calls are downstream; called_by are upstream (what depends on this node).
+//	  calls are upstream dependencies; called_by are downstream dependents.
 //	get_graph_impact: {seeds, depth, count, impacted:[{QN,Depth}], unknown, note}
 //	remember: {map, qn, at, expires, notes, note}
 //	recall: {map, count, query, notes:[{qn,at,text,title,expires,attrs}], note}
@@ -372,7 +372,10 @@ func (c *Client) getNode(ctx context.Context, qn string) (*nodeView, error) {
 }
 
 func (c *Client) fillEdges(ctx context.Context, svc *Service) {
-	if len(svc.Upstream) > 0 && len(svc.Downstream) > 0 {
+	// get_graph_node provides directed direct relationships. Impact only gives a
+	// bidirectional, potentially transitive set, so use it solely as a fallback
+	// when the node did not provide either relation.
+	if len(svc.Upstream) > 0 || len(svc.Downstream) > 0 {
 		return
 	}
 	body, err := c.call(ctx, "get_graph_impact", map[string]any{"seeds": []string{svc.QN}})

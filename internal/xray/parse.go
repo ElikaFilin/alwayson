@@ -199,11 +199,13 @@ func parseNode(body map[string]any) *nodeView {
 	} else if r, ok := blastFromText(n.Content); ok {
 		n.Blast, n.hasBlast = r, true
 	}
-	// calls = downstream; called_by = upstream. Also accept aliases.
-	n.Downstream = uniqueStrings(append(strList(body, "calls", "downstream", "depends_on", "dependencies"),
-		edgeNames(body, "downstream", "depends_on")...))
-	n.Upstream = uniqueStrings(append(strList(body, "called_by", "upstream", "depended_by", "dependents"),
-		edgeNames(body, "upstream", "depended_by")...))
+	// calls are services this node depends on; called_by are services that
+	// depend on this node. Keep those meanings aligned with Service.Upstream
+	// and Service.Downstream throughout alwayson.
+	n.Upstream = uniqueStrings(append(strList(body, "calls", "upstream", "depends_on", "dependencies"),
+		edgeNames(body, "upstream", "depends_on")...))
+	n.Downstream = uniqueStrings(append(strList(body, "called_by", "downstream", "depended_by", "dependents"),
+		edgeNames(body, "downstream", "depended_by")...))
 	return n
 }
 

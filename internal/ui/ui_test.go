@@ -142,6 +142,47 @@ func TestGraph(t *testing.T) {
 	}
 }
 
+func TestGraphNormalizesQualifiedDependencyNames(t *testing.T) {
+	const (
+		webQN = "map//catalog.json::web"
+		apiQN = "map//catalog.json::api"
+		dbQN  = "map//catalog.json::db"
+	)
+	srv := httptest.NewServer(Handler(Options{Services: services{
+		{Name: "web", QN: webQN, Upstream: []string{apiQN}},
+		{Name: "api", QN: apiQN, Upstream: []string{dbQN}},
+		{Name: "db", QN: dbQN},
+	}}))
+	defer srv.Close()
+
+	res, err := http.Get(srv.URL + "/api/graph")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var g struct {
+		Nodes []GraphNode `json:"nodes"`
+		Edges []GraphEdge `json:"edges"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&g); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.Nodes) != 3 || len(g.Edges) != 2 {
+		t.Fatalf("nodes %d edges %d: %+v %+v", len(g.Nodes), len(g.Edges), g.Nodes, g.Edges)
+	}
+	for _, n := range g.Nodes {
+		if n.External {
+			t.Fatalf("catalog service rendered as external: %+v", n)
+		}
+	}
+	want := map[GraphEdge]bool{{Source: "web", Target: "api"}: true, {Source: "api", Target: "db"}: true}
+	for _, e := range g.Edges {
+		if !want[e] {
+			t.Fatalf("unexpected edge %+v", e)
+		}
+	}
+}
+
 type scriptLLM struct{ n int }
 
 func (s *scriptLLM) Generate(context.Context, llm.Request) (llm.Response, error) {

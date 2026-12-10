@@ -45,11 +45,11 @@ func TestParseNodeEdgesWithoutUsingBlastForIngest(t *testing.T) {
 		"calls":     []any{"map//svc/db"},
 		"called_by": []any{"map//svc/web"},
 	})
-	if len(n.Downstream) != 1 || n.Downstream[0] != "map//svc/db" {
-		t.Fatalf("downstream = %v", n.Downstream)
-	}
-	if len(n.Upstream) != 1 || n.Upstream[0] != "map//svc/web" {
+	if len(n.Upstream) != 1 || n.Upstream[0] != "map//svc/db" {
 		t.Fatalf("upstream = %v", n.Upstream)
+	}
+	if len(n.Downstream) != 1 || n.Downstream[0] != "map//svc/web" {
+		t.Fatalf("downstream = %v", n.Downstream)
 	}
 }
 

@@ -249,6 +249,13 @@ func (o Options) graph(w http.ResponseWriter, r *http.Request) {
 
 	nodes := map[string]*GraphNode{}
 	edges := map[GraphEdge]bool{}
+	aliases := make(map[string]string, len(recs))
+	for _, rec := range recs {
+		name, qn := strings.TrimSpace(rec.Name), strings.TrimSpace(rec.QN)
+		if name != "" && qn != "" {
+			aliases[qn] = name
+		}
+	}
 	add := func(name string) *GraphNode {
 		n, ok := nodes[name]
 		if !ok {
@@ -258,14 +265,18 @@ func (o Options) graph(w http.ResponseWriter, r *http.Request) {
 		return n
 	}
 	link := func(from string, ups, downs []string) {
+		from = graphID(from, aliases)
+		if from == "" {
+			return
+		}
 		for _, u := range ups {
-			if u = strings.TrimSpace(u); u != "" && u != from {
+			if u = graphID(u, aliases); u != "" && u != from {
 				add(u)
 				edges[GraphEdge{Source: from, Target: u}] = true
 			}
 		}
 		for _, d := range downs {
-			if d = strings.TrimSpace(d); d != "" && d != from {
+			if d = graphID(d, aliases); d != "" && d != from {
 				add(d)
 				edges[GraphEdge{Source: d, Target: from}] = true
 			}
@@ -285,6 +296,11 @@ func (o Options) graph(w http.ResponseWriter, r *http.Request) {
 		if rec.BlastKnown {
 			b := rec.Blast
 			n.Blast = &b
+		}
+	}
+	for _, rec := range recs {
+		if rec.Name == "" {
+			continue
 		}
 		link(rec.Name, rec.Upstream, rec.Downstream)
 	}
@@ -350,6 +366,22 @@ func (o Options) graph(w http.ResponseWriter, r *http.Request) {
 		out["note"] = note
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// graphID keeps graph edges on the visible service IDs. x-ray relations use
+// qualified names while catalog records use short service names.
+func graphID(ref string, aliases map[string]string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	if name := aliases[ref]; name != "" {
+		return name
+	}
+	if i := strings.LastIndex(ref, "::"); i >= 0 && i+2 < len(ref) {
+		return ref[i+2:]
+	}
+	return ref
 }
 
 // servicesForGraph returns catalog records for the graph. It queries x-ray

@@ -88,8 +88,66 @@ func TestFindServiceBlastFromSearchHitOnly(t *testing.T) {
 	if svc.Description != "the api" {
 		t.Fatalf("description = %q", svc.Description)
 	}
-	if len(svc.Downstream) != 1 || svc.Downstream[0] != "map//svc/db" {
+	if len(svc.Upstream) != 1 || svc.Upstream[0] != "map//svc/db" {
+		t.Fatalf("upstream = %v", svc.Upstream)
+	}
+	if len(svc.Downstream) != 1 || svc.Downstream[0] != "map//svc/web" {
 		t.Fatalf("downstream = %v", svc.Downstream)
+	}
+}
+
+type countingCaller struct {
+	tools map[string]any
+	calls []string
+}
+
+func (f *countingCaller) ListTools(context.Context, string) ([]mcpclient.ToolInfo, error) {
+	return nil, nil
+}
+
+func (f *countingCaller) CallTool(_ context.Context, _, tool string, _ map[string]any) (*mcp.CallToolResult, error) {
+	f.calls = append(f.calls, tool)
+	v, ok := f.tools[tool]
+	if !ok {
+		return nil, errors.New("unknown tool " + tool)
+	}
+	if err, ok := v.(error); ok {
+		return nil, err
+	}
+	return &mcp.CallToolResult{StructuredContent: v}, nil
+}
+
+func TestFindServiceKeepsDirectedNodeEdges(t *testing.T) {
+	caller := &countingCaller{tools: map[string]any{
+		"search_graph": map[string]any{"results": []any{
+			map[string]any{"qn": "map//catalog.json::api", "kind": "service", "title": "api"},
+		}},
+		"get_graph_node": map[string]any{
+			"qn":        "map//catalog.json::api",
+			"title":     "api",
+			"called_by": []any{"map//catalog.json::web"},
+		},
+		"get_graph_impact": map[string]any{"impacted": []any{
+			map[string]any{"qn": "map//catalog.json::api"},
+			map[string]any{"qn": "map//catalog.json::web"},
+			map[string]any{"qn": "map//catalog.json::database"},
+		}},
+	}}
+	c := New(caller, "xray", zerolog.Nop())
+	svc, err := c.FindService(context.Background(), "api", "", nil)
+	if err != nil || svc == nil {
+		t.Fatalf("FindService: %v %v", svc, err)
+	}
+	if len(svc.Downstream) != 1 || svc.Downstream[0] != "map//catalog.json::web" {
+		t.Fatalf("downstream = %v, want [map//catalog.json::web]", svc.Downstream)
+	}
+	if len(svc.Upstream) != 0 {
+		t.Fatalf("upstream = %v, want no inferred impact edges", svc.Upstream)
+	}
+	for _, call := range caller.calls {
+		if call == "get_graph_impact" {
+			t.Fatal("get_graph_impact must not run when get_graph_node has direct edges")
+		}
 	}
 }
 
@@ -233,7 +291,10 @@ func TestFindServiceAttrsPrimaryOverPreview(t *testing.T) {
 	if svc.Description != "Service src/frontend (compose service frontend). Full description." {
 		t.Fatalf("description should come from node content, got %q", svc.Description)
 	}
-	if len(svc.Downstream) != 2 || svc.Downstream[0] != "ad" {
+	if len(svc.Upstream) != 2 || svc.Upstream[0] != "ad" {
+		t.Fatalf("upstream = %v", svc.Upstream)
+	}
+	if len(svc.Downstream) != 1 || svc.Downstream[0] != "load-generator" {
 		t.Fatalf("downstream = %v", svc.Downstream)
 	}
 }
