@@ -1,0 +1,50 @@
+# Scoped remediation identity for the disposable alwayson Lab 2 cluster.
+#
+# It inherits the lab's read-only diagnostic Role, then adds PATCH only for
+# the one Deployment used in the ImagePullBackOff exercise. Kubernetes RBAC
+# cannot limit a patch to the image field, so do not reuse this pattern for a
+# production workload without a purpose-built approval and validation layer.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: alwayson-chat-remediator
+  namespace: alwayson-lab
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: alwayson-chat-remediator-readonly
+  namespace: alwayson-lab
+subjects:
+  - kind: ServiceAccount
+    name: alwayson-chat-remediator
+    namespace: alwayson-lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: alwayson-lab-readonly
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: alwayson-chat-remediator-deployment-patch
+  namespace: alwayson-lab
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["atecontroller-image-pull-demo"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: alwayson-chat-remediator-deployment-patch
+  namespace: alwayson-lab
+subjects:
+  - kind: ServiceAccount
+    name: alwayson-chat-remediator
+    namespace: alwayson-lab
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: alwayson-chat-remediator-deployment-patch

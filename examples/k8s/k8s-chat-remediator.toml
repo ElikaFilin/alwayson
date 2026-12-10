@@ -1,0 +1,35 @@
+# Copy this file outside the repository and replace the kubeconfig path.
+# The referenced kubeconfig should contain only the short-lived
+# alwayson-chat-remediator identity. Its context name must match the
+# --context passed to Alwayson (alwayson-lab-readonly in this lab), because
+# the gateway pins every Kubernetes tool call to that context name.
+log_file = "stderr"
+read_only = false
+kubeconfig = "/absolute/path/to/alwayson-lab-chat-remediator.kubeconfig"
+cluster_provider_strategy = "kubeconfig"
+toolsets = ["core"]
+validation_enabled = true
+
+# Keep the generic MCP server from advertising unrelated write-capable tools.
+enabled_tools = [
+  "api_resources_list",
+  "events_list",
+  "pods_get",
+  "pods_list",
+  "pods_list_in_namespace",
+  "pods_log",
+  "resources_get",
+  "resources_list",
+  "resources_create_or_update",
+]
+
+# Keep credentials and application configuration out of the chat surface.
+[[denied_resources]]
+group = ""
+version = "v1"
+kind = "Secret"
+
+[[denied_resources]]
+group = ""
+version = "v1"
+kind = "ConfigMap"
