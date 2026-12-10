@@ -1,0 +1,67 @@
+{
+  "services": [
+    {
+      "name": "web",
+      "kind": "service",
+      "attrs": {
+        "namespace": "alwayson-lab",
+        "team": "lab",
+        "domain": "edge",
+        "tier": "1",
+        "blast_radius": "0.8",
+        "description": "Demonstration web entry point for the Lab 2 topology."
+      },
+      "calls": ["ateapi"]
+    },
+    {
+      "name": "ateapi",
+      "kind": "service",
+      "attrs": {
+        "namespace": "alwayson-lab",
+        "team": "lab",
+        "domain": "application",
+        "tier": "2",
+        "blast_radius": "0.6",
+        "description": "Demonstration API service. Its image-pull Warning is the Lab 2 event source."
+      },
+      "calls": ["postgres", "redis"]
+    },
+    {
+      "name": "atecontroller-image-pull-demo",
+      "kind": "service",
+      "attrs": {
+        "namespace": "alwayson-lab",
+        "team": "lab",
+        "domain": "agent-platform",
+        "tier": "2",
+        "blast_radius": "0.6",
+        "description": "Temporary Lab 2 workload used to demonstrate an atecontroller image-pull Warning."
+      },
+      "calls": ["ateapi"]
+    },
+    {
+      "name": "postgres",
+      "kind": "service",
+      "attrs": {
+        "namespace": "alwayson-lab",
+        "team": "lab",
+        "domain": "data",
+        "tier": "3",
+        "blast_radius": "0.9",
+        "description": "Demonstration relational data store."
+      }
+    },
+    {
+      "name": "redis",
+      "kind": "service",
+      "attrs": {
+        "namespace": "alwayson-lab",
+        "team": "lab",
+        "domain": "cache",
+        "tier": "3",
+        "blast_radius": "0.4",
+        "description": "Demonstration cache dependency."
+      }
+    }
+  ]
+}

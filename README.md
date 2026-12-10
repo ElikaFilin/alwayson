@@ -56,6 +56,7 @@ Do not point this agent at a production cluster unless you explicitly mean to.
 - [docs/flags.md](docs/flags.md) — complete flag reference
 - [docs/ui-conventions.md](docs/ui-conventions.md) — plain ES-module UI rules
 - [docs/reflection-system-prompt.md](docs/reflection-system-prompt.md) and [docs/chat-system-prompt.md](docs/chat-system-prompt.md) — seed prompts
+- [examples/](examples/) — reproducible, credential-free Lab 2 x-ray service-map example
 - [skills/](skills/) — how this agent was built, step by step, from the original prompts
 
 ## Layout
@@ -76,6 +77,7 @@ internal/usage/        per-model usage caps, persisted to x-ray
 internal/ui/           embedded web UI, chat, and voice proxy
 internal/config/       flag definitions
 docs/                  flags, prompts, UI conventions
+examples/              reproducible Lab 2 topology source
 skills/                step-by-step build guide
 ```
 
