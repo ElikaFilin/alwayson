@@ -24,7 +24,7 @@ func TestOllamaGenerateTranslatesTurnsToolsAndUsage(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{
 			"model":"qwen-local:3b",
-			"message":{"role":"assistant","content":"","tool_calls":[{"id":"call-current","function":{"name":"get_events","arguments":{"namespace":"alwayson-lab","limit":3}}}]},
+			"message":{"role":"assistant","content":"private draft reasoning</think>","tool_calls":[{"id":"call-current","function":{"name":"get_events","arguments":{"namespace":"alwayson-lab","limit":3}}}]},
 			"prompt_eval_count":11,
 			"eval_count":7
 		}`))
@@ -87,6 +87,46 @@ func TestOllamaGenerateTranslatesTurnsToolsAndUsage(t *testing.T) {
 	component := snapshot.Models[0].Components[0]
 	if component.Component != usage.ComponentChat || component.Requests != 1 || component.Input != 11 || component.Output != 7 || component.Tokens != 18 {
 		t.Fatalf("usage component = %+v", component)
+	}
+}
+
+func TestStripOllamaThinking(t *testing.T) {
+	tests := map[string]struct {
+		content string
+		want    string
+	}{
+		"standard thinking tags": {
+			content: "<think>private draft</think>final answer",
+			want:    "final answer",
+		},
+		"closing tag without opening tag": {
+			content: "private draft</think>\n\nfinal answer",
+			want:    "final answer",
+		},
+		"unfinished thinking": {
+			content: "<think>private draft",
+			want:    "",
+		},
+		"ordinary answer": {
+			content: "  ready  ",
+			want:    "ready",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			if got := stripOllamaThinking(tt.content); got != tt.want {
+				t.Fatalf("stripOllamaThinking(%q) = %q, want %q", tt.content, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestOllamaResponseRejectsThinkingOnlyAnswer(t *testing.T) {
+	_, err := ollamaResponse(&ollamaChatResponse{
+		Message: ollamaResponseMessage{Role: "assistant", Content: "<think>private draft"},
+	}, "qwen-local:3b")
+	if err == nil || err.Error() != "Ollama returned no final answer" {
+		t.Fatalf("err = %v", err)
 	}
 }
 

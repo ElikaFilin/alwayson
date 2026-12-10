@@ -244,8 +244,12 @@ func ollamaResponse(response *ollamaChatResponse, fallbackModel string) (Respons
 	if strings.TrimSpace(message.Role) == "" && strings.TrimSpace(message.Content) == "" && len(message.ToolCalls) == 0 {
 		return Response{}, fmt.Errorf("Ollama returned no message")
 	}
+	message.Content = stripOllamaThinking(message.Content)
+	if message.Content == "" && len(message.ToolCalls) == 0 {
+		return Response{}, fmt.Errorf("Ollama returned no final answer")
+	}
 	out := Response{
-		Text:  strings.TrimSpace(message.Content),
+		Text:  message.Content,
 		Raw:   message,
 		Model: firstNonEmpty(strings.TrimSpace(response.Model), fallbackModel),
 	}
@@ -269,6 +273,20 @@ func ollamaResponse(response *ollamaChatResponse, fallbackModel string) (Respons
 		})
 	}
 	return out, nil
+}
+
+// stripOllamaThinking is a defensive fallback for local models that return
+// draft reasoning in content despite a think:false request. Ollama tool calls
+// are independent of content, so this leaves function calling unchanged.
+func stripOllamaThinking(content string) string {
+	content = strings.TrimSpace(content)
+	if end := strings.LastIndex(content, "</think>"); end >= 0 {
+		return strings.TrimSpace(content[end+len("</think>"):])
+	}
+	if strings.HasPrefix(content, "<think>") {
+		return ""
+	}
+	return content
 }
 
 func ollamaArguments(raw json.RawMessage) (map[string]any, error) {
