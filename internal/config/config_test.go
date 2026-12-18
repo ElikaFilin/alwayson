@@ -50,6 +50,9 @@ func TestDefaultFlags(t *testing.T) {
 	if c.ChatProvider != ChatProviderGemini || c.ChatModel != "gemini-3-flash-preview" {
 		t.Fatalf("chat defaults: provider=%q model=%q", c.ChatProvider, c.ChatModel)
 	}
+	if c.ChatOnly {
+		t.Fatal("ChatOnly default = true, want false")
+	}
 	if c.OllamaURL != "http://127.0.0.1:11434" || c.OllamaModel != "qwen3:8b" {
 		t.Fatalf("ollama defaults: url=%q model=%q", c.OllamaURL, c.OllamaModel)
 	}
@@ -73,6 +76,9 @@ func TestDefaultFlags(t *testing.T) {
 	}
 	if !c.DecisionsSeverity {
 		t.Fatal("DecisionsSeverity default = false, want true")
+	}
+	if c.DecisionProvider != ProviderGemini || c.ReflectionProvider != ProviderGemini {
+		t.Fatalf("provider defaults: decision=%q reflection=%q", c.DecisionProvider, c.ReflectionProvider)
 	}
 	if c.DecisionTimeout != 20*time.Second {
 		t.Fatalf("DecisionTimeout default = %s, want 20s", c.DecisionTimeout)
@@ -125,7 +131,9 @@ func TestParseFlags(t *testing.T) {
 		"--threshold-warning=0.25",
 		"--threshold-critical=0.6",
 		"--decisions-severity=false",
+		"--decision-provider=ollama",
 		"--decision-timeout=10s",
+		"--reflection-provider=ollama",
 	}
 	if err := fs.Parse(args); err != nil {
 		t.Fatal(err)
@@ -212,6 +220,9 @@ func TestParseFlags(t *testing.T) {
 	if c.DecisionTimeout != 10*time.Second {
 		t.Fatalf("DecisionTimeout = %s, want 10s", c.DecisionTimeout)
 	}
+	if c.DecisionProvider != ProviderOllama || c.ReflectionProvider != ProviderOllama || !c.UsesOllama() {
+		t.Fatalf("provider flags: decision=%q reflection=%q usesOllama=%v", c.DecisionProvider, c.ReflectionProvider, c.UsesOllama())
+	}
 }
 
 func TestValidateRejectsBadValues(t *testing.T) {
@@ -251,6 +262,16 @@ func TestValidateRejectsBadValues(t *testing.T) {
 		t.Fatal("expected invalid chat-provider to fail")
 	}
 	c = Default()
+	c.DecisionProvider = "remote"
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected invalid decision-provider to fail")
+	}
+	c = Default()
+	c.ReflectionProvider = "remote"
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected invalid reflection-provider to fail")
+	}
+	c = Default()
 	c.ChatProvider = ChatProviderOllama
 	c.OllamaURL = "not-a-url"
 	if err := c.Validate(); err == nil {
@@ -261,6 +282,12 @@ func TestValidateRejectsBadValues(t *testing.T) {
 	c.OllamaModel = " "
 	if err := c.Validate(); err == nil {
 		t.Fatal("expected empty ollama model to fail")
+	}
+	c = Default()
+	c.DecisionProvider = ProviderOllama
+	c.OllamaModel = " "
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected empty ollama model for decision provider to fail")
 	}
 	c = Default()
 	c.ThresholdWarning = 0.8
@@ -422,5 +449,41 @@ func TestMCPAllowToolsRejectsBadValues(t *testing.T) {
 	c.MCPAllowTools = []MCPToolAllow{{Server: "xray", Tools: []string{"a"}}, {Server: "XRAY", Tools: []string{"b"}}}
 	if err := c.Validate(); err == nil {
 		t.Fatal("duplicate server must fail")
+	}
+}
+
+func TestChatOnlyRequiresExplicitUpstreamToolAllowList(t *testing.T) {
+	c := Default()
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	c.AddFlags(fs)
+	if err := fs.Parse([]string{"--chat-only", "--mcp-server=k8s=http://127.0.0.1:8084/mcp"}); err != nil {
+		t.Fatal(err)
+	}
+	if !c.ChatOnly {
+		t.Fatal("ChatOnly = false, want true")
+	}
+	c.MCPServers = []MCPServer{{Name: "k8s", URL: "http://127.0.0.1:8084/mcp"}}
+	if err := c.Validate(); err == nil {
+		t.Fatal("chat-only without an allow list must fail")
+	}
+	c.MCPAllowTools = []MCPToolAllow{{Server: "k8s", Tools: []string{"pods_get"}}}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("chat-only with an allow list: %v", err)
+	}
+}
+
+func TestUIStateSourceRequiresChatOnlyAndBareURL(t *testing.T) {
+	c := Default()
+	c.UIStateSource = "http://127.0.0.1:18090"
+	if err := c.Validate(); err == nil {
+		t.Fatal("ui state source without chat-only must fail")
+	}
+	c.ChatOnly = true
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid chat-only state source: %v", err)
+	}
+	c.UIStateSource = "http://127.0.0.1:18090/#graph"
+	if err := c.Validate(); err == nil {
+		t.Fatal("state source fragment must fail")
 	}
 }

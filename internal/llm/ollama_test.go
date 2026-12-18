@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -148,6 +149,33 @@ func TestOllamaGenerateRetriesTransientHTTPFailure(t *testing.T) {
 	}
 	if calls.Load() != 2 || response.Text != "ready" {
 		t.Fatalf("calls=%d response=%+v", calls.Load(), response)
+	}
+}
+
+func TestOllamaGenerateGuidesForcedToolSelection(t *testing.T) {
+	var got ollamaChatRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte(`{"model":"qwen-local:3b","message":{"role":"assistant","tool_calls":[{"function":{"name":"submit_reflection","arguments":{"health_summary":"stable"}}}]}}`))
+	}))
+	defer server.Close()
+
+	response, err := (Ollama{BaseURL: server.URL, HTTPClient: server.Client()}).Generate(context.Background(), Request{
+		Model:     "qwen-local:3b",
+		System:    "Review the workspace.",
+		ForceTool: "submit_reflection",
+		Tools:     []ToolDecl{{Name: "submit_reflection", Schema: map[string]any{"type": "object"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Messages) != 1 || !strings.Contains(got.Messages[0].Content, "must call the submit_reflection tool now") {
+		t.Fatalf("system prompt = %+v", got.Messages)
+	}
+	if len(response.Calls) != 1 || response.Calls[0].Name != "submit_reflection" {
+		t.Fatalf("response = %+v", response)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 
 	"github.com/triageagent-dev/alwayson/internal/gemini"
 	"github.com/triageagent-dev/alwayson/internal/issue"
+	"github.com/triageagent-dev/alwayson/internal/llm"
 	"google.golang.org/genai"
 )
 
@@ -88,29 +89,70 @@ func (d *GeminiDecider) Decide(ctx context.Context, in DecisionInput) (Decision,
 	if err != nil {
 		return Decision{}, err
 	}
-	out := Decision{Model: res.Model}
 	if res.JSON != nil {
-		var parsed struct {
-			Severity    string  `json:"severity"`
-			Reason      string  `json:"reason"`
-			Probability float64 `json:"probability"`
-		}
-		if err := json.Unmarshal(res.JSON, &parsed); err != nil {
-			return Decision{}, fmt.Errorf("decode decision: %w", err)
-		}
-		sev, ok := issue.ParseSeverity(parsed.Severity)
-		if !ok {
-			return Decision{}, fmt.Errorf("decision: unknown severity %q", parsed.Severity)
-		}
-		out.Severity = sev
-		out.Reason = parsed.Reason
-		out.Probability = parsed.Probability
-		if out.Model == "" {
-			out.Model = res.Model
-		}
-		return out, nil
+		return decodeDecision(res.JSON, res.Model)
 	}
 	return Decision{}, fmt.Errorf("decision: empty JSON response")
+}
+
+// LLMDecider makes a structured severity decision through any LLM that
+// follows the shared turn-based contract. Ollama/Qwen uses this path because
+// it has no Gemini Decisions API equivalent.
+type LLMDecider struct {
+	LLM   llm.LLM
+	Model string
+}
+
+// Decide implements Decider.
+func (d *LLMDecider) Decide(ctx context.Context, in DecisionInput) (Decision, error) {
+	if d == nil || d.LLM == nil {
+		return Decision{}, fmt.Errorf("decision model is not configured")
+	}
+	response, err := d.LLM.Generate(ctx, llm.Request{
+		Model:  d.Model,
+		System: decisionSystem,
+		Turns:  []llm.Turn{{Role: "user", Text: FormatDecisionPrompt(in)}},
+	})
+	if err != nil {
+		return Decision{}, err
+	}
+	model := response.Model
+	if model == "" {
+		model = d.Model
+	}
+	return decodeDecision([]byte(stripJSONFence(response.Text)), model)
+}
+
+func decodeDecision(data []byte, model string) (Decision, error) {
+	var parsed struct {
+		Severity    string  `json:"severity"`
+		Reason      string  `json:"reason"`
+		Probability float64 `json:"probability"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return Decision{}, fmt.Errorf("decode decision: %w", err)
+	}
+	sev, ok := issue.ParseSeverity(parsed.Severity)
+	if !ok {
+		return Decision{}, fmt.Errorf("decision: unknown severity %q", parsed.Severity)
+	}
+	return Decision{
+		Severity:    sev,
+		Reason:      parsed.Reason,
+		Probability: parsed.Probability,
+		Model:       model,
+	}, nil
+}
+
+func stripJSONFence(text string) string {
+	text = strings.TrimSpace(text)
+	if strings.HasPrefix(text, "```json") {
+		text = strings.TrimPrefix(text, "```json")
+	} else if strings.HasPrefix(text, "```") {
+		text = strings.TrimPrefix(text, "```")
+	}
+	text = strings.TrimSuffix(strings.TrimSpace(text), "```")
+	return strings.TrimSpace(text)
 }
 
 // FormatDecisionPrompt serializes input as JSON. The payload has no

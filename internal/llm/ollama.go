@@ -37,9 +37,6 @@ type Ollama struct {
 
 // Generate implements LLM.
 func (o Ollama) Generate(ctx context.Context, req Request) (Response, error) {
-	if strings.TrimSpace(req.ForceTool) != "" {
-		return Response{}, fmt.Errorf("Ollama does not support forced tool selection")
-	}
 	model := ollamaModelName(req.Model)
 	if model == "" {
 		return Response{}, fmt.Errorf("model is not set")
@@ -179,7 +176,12 @@ func (o Ollama) recordUsage(model, component string, response *ollamaChatRespons
 func ollamaRequest(req Request, model string) ollamaChatRequest {
 	messages := make([]ollamaMessage, 0, len(req.Turns)+1)
 	if system := strings.TrimSpace(req.System); system != "" {
+		if force := strings.TrimSpace(req.ForceTool); force != "" {
+			system += "\n\nYou must call the " + force + " tool now. Do not reply with prose or call another tool."
+		}
 		messages = append(messages, ollamaMessage{Role: "system", Content: system})
+	} else if force := strings.TrimSpace(req.ForceTool); force != "" {
+		messages = append(messages, ollamaMessage{Role: "system", Content: "You must call the " + force + " tool now. Do not reply with prose or call another tool."})
 	}
 	for _, turn := range req.Turns {
 		switch turn.Role {

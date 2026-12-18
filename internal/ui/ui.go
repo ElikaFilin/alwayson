@@ -55,7 +55,10 @@ type EventLister interface {
 
 // Options configure the UI.
 type Options struct {
-	Tools       Tools
+	Tools Tools
+	// StateSource, when set, serves the dashboard's read-only state endpoints
+	// from another Alwayson UI. Chat, voice, MCP, config, and usage stay local.
+	StateSource http.Handler
 	Services    ServiceLister
 	Catalog     ServiceQuerier // optional; used when the cache is empty or stale
 	CatalogTTL  time.Duration  // default 5m; ignored when Catalog is nil
@@ -100,16 +103,31 @@ func Handler(o Options) http.Handler {
 	files := http.FileServer(http.FS(sub))
 	mux.Handle("GET /", secure(noCache(files)))
 	mux.HandleFunc("GET /api/config", o.config)
-	mux.HandleFunc("GET /api/issues", o.tool("get_issues"))
-	mux.HandleFunc("GET /api/events", o.tool("get_events"))
-	mux.HandleFunc("GET /api/services", o.tool("get_services"))
-	mux.HandleFunc("GET /api/health", o.tool("get_health"))
-	mux.HandleFunc("GET /api/dependencies", o.tool("get_dependencies"))
-	mux.HandleFunc("GET /api/graph", o.graph)
+	if o.StateSource != nil {
+		for _, path := range mirroredStatePaths {
+			mux.Handle("GET "+path, o.StateSource)
+		}
+	} else {
+		mux.HandleFunc("GET /api/issues", o.tool("get_issues"))
+		mux.HandleFunc("GET /api/events", o.tool("get_events"))
+		mux.HandleFunc("GET /api/services", o.tool("get_services"))
+		mux.HandleFunc("GET /api/health", o.tool("get_health"))
+		mux.HandleFunc("GET /api/dependencies", o.tool("get_dependencies"))
+		mux.HandleFunc("GET /api/graph", o.graph)
+	}
 	mux.HandleFunc("GET /api/usage", o.usage)
 	mux.HandleFunc("POST /api/chat", o.chat)
 	mux.HandleFunc("GET /api/voice", o.voice)
 	return mux
+}
+
+var mirroredStatePaths = []string{
+	"/api/issues",
+	"/api/events",
+	"/api/services",
+	"/api/health",
+	"/api/dependencies",
+	"/api/graph",
 }
 
 func secure(h http.Handler) http.Handler {

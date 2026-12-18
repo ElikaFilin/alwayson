@@ -87,6 +87,7 @@ func run() error {
 		Bool("dedup", cfg.Dedup).
 		Dur("dedupWindow", cfg.DedupWindow).
 		Int("dedupMaxKeys", cfg.DedupMaxKeys).
+		Bool("chatOnly", cfg.ChatOnly).
 		Bool("gemini", cfg.Gemini).
 		Str("geminiAuth", cfg.GeminiAuth).
 		Int("mcpServers", len(cfg.MCPServers)).
@@ -147,18 +148,23 @@ func run() error {
 	}
 	xrayConfigured := cfg.XRayConfigured()
 	xrayConnected := mcpMgr != nil && mcpMgr.HasServer(xrayName)
-	decisionsOn := cfg.DecisionsSeverity && cfg.Gemini && gem != nil
-	if decisionsOn {
-		if err := gem.DecisionsAvailable(); err != nil {
+	decisionsOn := !cfg.ChatOnly && cfg.DecisionsSeverity
+	if decisionsOn && cfg.DecisionProvider == config.ProviderGemini {
+		if gem == nil {
+			log.Info().Msg("decisions provider is gemini but --gemini is off; starting severity will be kept")
+			decisionsOn = false
+		} else if err := gem.DecisionsAvailable(); err != nil {
 			log.Warn().Err(err).Str("backend", gem.BackendName()).Str("model", gem.Models().Decision).
 				Msg("decisions unavailable on " + gem.BackendName() + ", starting severity kept")
 			decisionsOn = false
 		}
 	}
-	pipelineOn := xrayConfigured && xrayConnected
+	pipelineReady := xrayConfigured && xrayConnected
+	pipelineOn := !cfg.ChatOnly && pipelineReady
 
 	log.Info().
 		Bool("pipeline", pipelineOn).
+		Bool("chatOnly", cfg.ChatOnly).
 		Bool("xrayConfigured", xrayConfigured).
 		Bool("xrayConnected", xrayConnected).
 		Str("xrayServer", xrayName).
@@ -167,15 +173,17 @@ func run() error {
 		Str("workspace", workspace).
 		Bool("decisions.severity", decisionsOn).
 		Bool("decisions.flag", cfg.DecisionsSeverity).
+		Str("decisionProvider", cfg.DecisionProvider).
+		Str("reflectionProvider", cfg.ReflectionProvider).
 		Bool("gemini", cfg.Gemini).
 		Float64("thresholdWarning", cfg.ThresholdWarning).
 		Float64("thresholdCritical", cfg.ThresholdCritical).
 		Dur("decisionTimeout", cfg.DecisionTimeout).
 		Msg("event pipeline")
 
-	reflectionOn := cfg.Reflection && pipelineOn && cfg.Gemini && gem != nil
-	if cfg.Reflection && !reflectionOn {
-		log.Info().Bool("pipeline", pipelineOn).Bool("gemini", cfg.Gemini).Msg("reflection needs --gemini and the x-ray pipeline; reflection off")
+	reflectionOn := !cfg.ChatOnly && cfg.Reflection && pipelineReady && providerAvailable(cfg.ReflectionProvider, gem)
+	if cfg.Reflection && !reflectionOn && !cfg.ChatOnly {
+		log.Info().Bool("pipeline", pipelineOn).Str("provider", cfg.ReflectionProvider).Msg("reflection needs its provider and the x-ray pipeline; reflection off")
 	}
 	var ruleStore *rules.Store
 	if reflectionOn && cfg.ReflectionRules {
@@ -183,34 +191,49 @@ func run() error {
 	}
 	health := reflection.NewHealthStore()
 
-	var an *analyzer.Analyzer
-	if pipelineOn {
+	var (
+		an             *analyzer.Analyzer
+		ollamaDecision *llm.Ollama
+	)
+	if pipelineReady {
 		xr = xray.New(mcpMgr, xrayName, log).WithMap(cfg.XRayMap).WithMemoryMap(cfg.XRayMemoryMap)
 		if err := xr.DiscoverTools(ctx); err != nil {
 			log.Warn().Err(err).Str("server", xrayName).Msg("x-ray tool schema discovery failed; using documented argument names")
 		}
-		var decider analyzer.Decider
-		if decisionsOn {
-			decider = &analyzer.GeminiDecider{Client: gem}
-		} else if cfg.DecisionsSeverity && !cfg.Gemini {
-			log.Info().Msg("decisions.severity is on but --gemini is off; starting severity will be kept")
+		if !cfg.ChatOnly {
+			var decider analyzer.Decider
+			if decisionsOn {
+				switch cfg.DecisionProvider {
+				case config.ProviderGemini:
+					decider = &analyzer.GeminiDecider{Client: gem}
+				case config.ProviderOllama:
+					ollamaDecision = &llm.Ollama{
+						BaseURL:    cfg.OllamaURL,
+						Timeout:    cfg.DecisionTimeout,
+						Log:        log,
+						Name:       "decision",
+						UsageModel: cfg.OllamaUsageModel(),
+					}
+					decider = &analyzer.LLMDecider{LLM: ollamaDecision, Model: cfg.OllamaModel}
+				}
+			}
+			an = analyzer.New(analyzer.Options{
+				Memory:            analyzer.Adapter{Client: xr},
+				Store:             store,
+				Decider:           decider,
+				Workspace:         workspace,
+				ThresholdWarning:  cfg.ThresholdWarning,
+				ThresholdCritical: cfg.ThresholdCritical,
+				DecisionsEnabled:  decisionsOn,
+				DecisionTimeout:   cfg.DecisionTimeout,
+				Events:            evbuf,
+				Services:          svccache,
+				Gate:              gateOrNil(ruleStore),
+			}, log)
+			an.Start(ctx)
+			defer an.Stop()
+			warningHandler = an
 		}
-		an = analyzer.New(analyzer.Options{
-			Memory:            analyzer.Adapter{Client: xr},
-			Store:             store,
-			Decider:           decider,
-			Workspace:         workspace,
-			ThresholdWarning:  cfg.ThresholdWarning,
-			ThresholdCritical: cfg.ThresholdCritical,
-			DecisionsEnabled:  decisionsOn,
-			DecisionTimeout:   cfg.DecisionTimeout,
-			Events:            evbuf,
-			Services:          svccache,
-			Gate:              gateOrNil(ruleStore),
-		}, log)
-		an.Start(ctx)
-		defer an.Stop()
-		warningHandler = an
 	} else if xrayConfigured && !xrayConnected {
 		log.Warn().Str("server", xrayName).Msg("x-ray is configured but not connected; ingest disabled, logging only")
 	}
@@ -227,13 +250,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if cfg.ChatProvider == config.ChatProviderOllama {
-		if _, explicit := prices[cfg.ChatUsageModel()]; !explicit {
-			prices[cfg.ChatUsageModel()] = usage.Price{}
+	if cfg.UsesOllama() {
+		if _, explicit := prices[cfg.OllamaUsageModel()]; !explicit {
+			prices[cfg.OllamaUsageModel()] = usage.Price{}
 		}
 	}
 	var mem usage.Memory
-	if xr != nil {
+	if xr != nil && !cfg.ChatOnly {
 		mem = xr
 	}
 	tracker := usage.New(usage.Config{
@@ -248,12 +271,17 @@ func run() error {
 		Location:       time.Local,
 		Log:            log,
 	})
-	if err := tracker.Load(ctx); err != nil {
-		log.Warn().Err(err).Str("component", "usage").Msg("could not load usage from x-ray memory; counting in process memory until the next successful flush")
+	if !cfg.ChatOnly {
+		if err := tracker.Load(ctx); err != nil {
+			log.Warn().Err(err).Str("component", "usage").Msg("could not load usage from x-ray memory; counting in process memory until the next successful flush")
+		}
 	}
 	tracker.Start(ctx)
 	if gem != nil {
 		gem.Tracker = tracker
+	}
+	if ollamaDecision != nil {
+		ollamaDecision.Tracker = tracker
 	}
 
 	sources := mcpserver.Sources{
@@ -274,7 +302,8 @@ func run() error {
 		Log:         log,
 	})
 	if reflectionOn {
-		if err := startReflection(ctx, cfg, log, gem, xr, sources, store, evbuf, ruleStore, health, workspace, tools); err != nil {
+		reflectionLLM, backend := reflectionProvider(cfg, gem, tracker, log)
+		if err := startReflection(ctx, cfg, log, reflectionLLM, backend, xr, sources, store, evbuf, ruleStore, health, workspace, tools); err != nil {
 			return err
 		}
 	}
@@ -283,11 +312,20 @@ func run() error {
 		info := version.Current(cluster.Context, cluster.Server)
 		srv := mcpserver.New(cfg.MCPListen, info, log, sources)
 		if cfg.UI {
-			srv.Handle("/", newUI(ctx, cfg, log, gem, xr, srv, sources, store, workspace, tracker, tools))
+			handler, err := newUI(ctx, cfg, log, gem, xr, srv, sources, store, workspace, tracker, tools)
+			if err != nil {
+				return err
+			}
+			srv.Handle("/", handler)
 		}
 		if err := srv.Start(ctx); err != nil {
 			return fmt.Errorf("mcp listen %s: %w", cfg.MCPListen, err)
 		}
+	}
+	if cfg.ChatOnly {
+		log.Info().Msg("chat-only mode: event watcher, issue ingest, decisions, reflection, and usage persistence are disabled")
+		<-ctx.Done()
+		return nil
 	}
 
 	ctrl := controller.New(client, controller.Options{
@@ -310,7 +348,7 @@ func run() error {
 // text chat through the selected provider, and Gemini Live voice when Gemini
 // is configured. The chat/voice system prompt is loaded from x-ray memory.
 func newUI(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemini.Client, xr *xray.Client,
-	srv *mcpserver.Server, sources mcpserver.Sources, store *issue.Store, workspace string, tracker *usage.Tracker, tools mcpserver.ToolRunner) http.Handler {
+	srv *mcpserver.Server, sources mcpserver.Sources, store *issue.Store, workspace string, tracker *usage.Tracker, tools mcpserver.ToolRunner) (http.Handler, error) {
 	if tools == nil {
 		tools = srv.Internal()
 	}
@@ -329,13 +367,22 @@ func newUI(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemi
 		Version:     version.Version,
 		Log:         log,
 	}
+	if cfg.UIStateSource != "" {
+		stateSource, err := ui.NewStateProxy(cfg.UIStateSource)
+		if err != nil {
+			return nil, fmt.Errorf("ui state source: %w", err)
+		}
+		opts.StateSource = stateSource
+	}
 	engine := &chat.Engine{Model: chatModel, Tools: tools, Log: log}
 	if xr != nil {
 		engine.Memory = xr
 		loader := &prompt.Loader{Mem: xr, Key: cfg.ChatPromptKey, TTL: cfg.ReflectionPromptTTL, Log: log}
 		engine.Prompt = loader
-		if cfg.ChatPromptSeed != "" {
+		if cfg.ChatPromptSeed != "" && !cfg.ChatOnly {
 			seedChatPrompt(ctx, cfg, log, xr, loader)
+		} else if cfg.ChatPromptSeed != "" {
+			log.Info().Str("component", "ui").Msg("chat-only mode: skipped chat prompt seeding")
 		}
 	}
 	switch cfg.ChatProvider {
@@ -361,8 +408,9 @@ func newUI(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemi
 		}
 	}
 	log.Info().Str("component", "ui").Str("listen", cfg.MCPListen).Str("chat_provider", cfg.ChatProvider).Bool("chat", engine.LLM != nil).Str("chat_model", chatModel).
+		Str("state_source", cfg.UIStateSource).
 		Bool("voice", opts.Live != nil).Str("voice_model", opts.VoiceModel).Str("prompt_key", cfg.ChatPromptKey).Msg("web UI enabled")
-	return ui.Handler(opts)
+	return ui.Handler(opts), nil
 }
 
 func seedChatPrompt(ctx context.Context, cfg config.Config, log zerolog.Logger, xr *xray.Client, loader *prompt.Loader) {
@@ -397,10 +445,28 @@ func gateOrNil(s *rules.Store) analyzer.EventGate {
 	return s
 }
 
+func providerAvailable(provider string, gem *gemini.Client) bool {
+	return provider == config.ProviderOllama || gem != nil
+}
+
+func reflectionProvider(cfg config.Config, gem *gemini.Client, tracker *usage.Tracker, log zerolog.Logger) (llm.LLM, string) {
+	if cfg.ReflectionProvider == config.ProviderOllama {
+		return llm.Ollama{
+			BaseURL:    cfg.OllamaURL,
+			Timeout:    cfg.ReflectionCallTimeout,
+			Log:        log,
+			Name:       "reflection",
+			Tracker:    tracker,
+			UsageModel: cfg.OllamaUsageModel(),
+		}, config.ProviderOllama
+	}
+	return llm.Gemini{Client: gem, Timeout: cfg.ReflectionCallTimeout, Log: log, Name: "reflection"}, gem.BackendName()
+}
+
 // startReflection wires the reflection loop: the system prompt from x-ray
-// memory (optionally seeded once from a file), the in-process tools, the
-// Gemini reflection model, predictions, and the announcer.
-func startReflection(ctx context.Context, cfg config.Config, log zerolog.Logger, gem *gemini.Client, xr *xray.Client,
+// memory (optionally seeded once from a file), the selected reflection model,
+// the in-process tools, predictions, and the announcer.
+func startReflection(ctx context.Context, cfg config.Config, log zerolog.Logger, model llm.LLM, backend string, xr *xray.Client,
 	sources mcpserver.Sources, store *issue.Store, evbuf *observe.EventBuffer, ruleStore *rules.Store, health *reflection.HealthStore, workspace string, tools mcpserver.ToolRunner) error {
 	prompt := &reflection.PromptLoader{Mem: xr, Key: cfg.ReflectionPromptKey, QN: cfg.ReflectionPromptQN, TTL: cfg.ReflectionPromptTTL, Log: log}
 	lctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -445,7 +511,7 @@ func startReflection(ctx context.Context, cfg config.Config, log zerolog.Logger,
 		DryRun:           cfg.ReflectionDryRun,
 		DefaultWorkspace: workspace,
 	}, reflection.Deps{
-		LLM:         llm.Gemini{Client: gem, Timeout: cfg.ReflectionCallTimeout, Log: log, Name: "reflection"},
+		LLM:         model,
 		Memory:      xr,
 		Tools:       tools,
 		Prompt:      prompt,
@@ -460,7 +526,7 @@ func startReflection(ctx context.Context, cfg config.Config, log zerolog.Logger,
 	log.Info().
 		Str("component", "reflection").
 		Str("model", rc.Model).
-		Str("backend", gem.BackendName()).
+		Str("backend", backend).
 		Dur("interval", rc.Interval).
 		Dur("checkInterval", rc.CheckInterval).
 		Dur("minEarlyGap", rc.MinEarlyGap).

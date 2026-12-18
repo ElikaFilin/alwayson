@@ -13,14 +13,17 @@ Environment variables used by some flags (set them in the shell, never in the re
 | --- | --- | --- |
 | `--burst` | `100` | Burst size for API server rate limiting. |
 | `--chat-model` | `gemini-3-flash-preview` | Gemini model for UI text chat (Models.GenerateContent with tool calling). Used with `--chat-provider=gemini`. |
+| `--chat-only` | `false` | Serve chat and UI tools without watching Events, opening issues, running decisions, or running reflection. Requires an explicit `--mcp-allow-tools` entry for every upstream MCP server. |
 | `--chat-provider` | `gemini` | Provider for UI text chat: `gemini` (default) or `ollama`. Ollama chat does not require `--gemini`; voice remains Gemini-only. |
 | `--chat-prompt-key` | `chat-system-prompt` | Name of the chat/voice system prompt in x-ray memory: type=prompt, memory_key=prompt:<key> in --xray-memory-map. Default chat-system-prompt. If missing, a short built-in prompt is used. |
 | `--chat-prompt-seed` | (empty) | Local file that is the chat system prompt. On every start it is saved into x-ray memory under --chat-prompt-key, replacing the stored note when the text changed (unchanged text is skipped). Example: docs/chat-system-prompt.md. |
+| `--ui-state-source` | (empty) | Bare `http://` or `https://` base URL of another Alwayson UI. In `--chat-only` mode, mirrors its read-only graph, events, issues, health, and service-detail endpoints while chat stays local. |
 | `--chat-timeout` | `2m0s` | Timeout for one chat model turn (default 2m). A whole chat request gets twice that. |
 | `--context` | (empty) | Kubeconfig context to use. Defaults to the current-context. |
 | `--daily-cost-limit` | (empty) | Estimated USD cap across all models per calendar day. 0 (default) means unlimited. Clearly an estimate, not a billed amount. |
+| `--decision-provider` | `gemini` | Provider for severity decisions: `gemini` (default) or `ollama`. Ollama uses `--ollama-model`. |
 | `--decision-timeout` | `20s` | Timeout for a decision-model call (default 20s). On timeout the starting severity stays. |
-| `--decisions-severity` | `true` | Run the decision model (gemini-decision-1) on new issues (decisions.severity). On by default. If off, Gemini is disabled, the call fails, or it exceeds --decision-timeout, the starting severity stays. |
+| `--decisions-severity` | `true` | Run the selected decision provider on new issues. On by default. If it is off, unavailable, or exceeds `--decision-timeout`, the starting severity stays. |
 | `--dedup` | `true` | Deduplicate repeated Events that share type, reason, involved object, note, and reporting controller. The first occurrence is logged; later adds/updates in --dedup-window are suppressed and summarized. |
 | `--dedup-max-keys` | `10000` | Maximum number of Event keys to track for deduplication. Idle keys older than twice --dedup-window are dropped; if the cap is hit, the least recently updated keys are evicted. |
 | `--dedup-window` | `5m0s` | Window for Event deduplication. After it expires, a summary line is logged for any suppressed repeats. |
@@ -44,10 +47,10 @@ Environment variables used by some flags (set them in the shell, never in the re
 | `--model-limit` | (empty) | Per-model usage cap, repeatable. Format name=rpm:10,tpm:200000,rph:200,tph:1000000,rpd:500,tpd:2000000,vpd:30,cpd:2. 0 means unlimited. name=default or * changes the conservative built-in defaults applied to every model. |
 | `--model-price` | (empty) | Estimated USD rates, repeatable, for the cost cap and usage page. Format name=in:0.15,out:0.60,think:0.60,audio_min:0.01 (per 1M tokens / per voice minute). Estimates, not billed amounts. |
 | `--namespace` | (empty) | Namespace to watch. Empty (default) watches Events in all namespaces. |
-| `--ollama-model` | `qwen3:8b` | Local Ollama model for UI text chat when `--chat-provider=ollama`. |
-| `--ollama-url` | `http://127.0.0.1:11434` | Base URL for the Ollama API used by `--chat-provider=ollama`. |
+| `--ollama-model` | `qwen3:8b` | Local Ollama model for any selected Ollama provider. |
+| `--ollama-url` | `http://127.0.0.1:11434` | Base URL for any selected Ollama provider. |
 | `--qps` | `50` | Maximum queries per second to the API server. |
-| `--reflection` | `true` | Run the reflection loop (needs --gemini and the x-ray pipeline). On by default; --reflection=false disables it entirely. |
+| `--reflection` | `true` | Run the reflection loop (needs its provider and the x-ray pipeline). On by default; --reflection=false disables it entirely. |
 | `--reflection-call-timeout` | `2m0s` | Timeout for one reflection model turn, bounded by the time left in the pass. Default 2m. Independent of --gemini-timeout (decision model). |
 | `--reflection-check-interval` | `10m0s` | How often to check the current state for changes; a change can start an early pass. Default 10m. |
 | `--reflection-critical-bypass` | `true` | New critical or warning (high) issues, and severity rises to high, bypass the early gap once. Other issue changes wait until the gap expires and are never dropped. Default true. |
@@ -58,8 +61,9 @@ Environment variables used by some flags (set them in the shell, never in the re
 | `--reflection-max-memory-writes` | `3` | Memory adds/replaces per pass, 1-3 (default and hard maximum 3). |
 | `--reflection-max-messages` | `3` | Maximum team messages per pass after grouping by cause (default 3). Staying quiet is the normal answer. |
 | `--reflection-min-early-gap` | `30m0s` | Minimum time between early (change-triggered) passes per workspace. Default 30m. |
-| `--reflection-model` | `gemini-3.8-flash` | Gemini model for reflection passes (Models.GenerateContent with function calling). Default gemini-3.8-flash. |
+| `--reflection-model` | `gemini-3.8-flash` | Model for reflection passes. Set `qwen3:8b` with `--reflection-provider=ollama`. |
 | `--reflection-predictions` | `xray` | Prediction source: xray (read type=prediction notes from the memory map, default) or none. |
+| `--reflection-provider` | `gemini` | Provider for reflection: `gemini` (default) or `ollama`. Ollama supports tool calls and uses `--reflection-model`. |
 | `--reflection-prompt-key` | `reflection-system-prompt` | Name of the reflection system prompt in x-ray memory: a note in --xray-memory-map with type=prompt and memory_key=prompt:<key>. Default reflection-system-prompt. |
 | `--reflection-prompt-qn` | (empty) | Exact qn of the reflection system prompt note (read with get_graph_node). Overrides --reflection-prompt-key. |
 | `--reflection-prompt-seed` | (empty) | Local file to seed the system prompt into x-ray memory once, only if it is missing. Example: docs/reflection-system-prompt.md. |

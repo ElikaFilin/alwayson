@@ -11,10 +11,15 @@ import (
 )
 
 const (
+	// ProviderGemini uses Gemini APIs.
+	ProviderGemini = "gemini"
+	// ProviderOllama uses a local Ollama model.
+	ProviderOllama = "ollama"
+
 	// ChatProviderGemini uses Gemini GenerateContent for UI text chat.
-	ChatProviderGemini = "gemini"
+	ChatProviderGemini = ProviderGemini
 	// ChatProviderOllama uses a local Ollama model for UI text chat.
-	ChatProviderOllama = "ollama"
+	ChatProviderOllama = ProviderOllama
 )
 
 // Config holds process flags for alwayson.
@@ -50,11 +55,13 @@ type Config struct {
 	ThresholdWarning    float64
 	ThresholdCritical   float64
 	DecisionsSeverity   bool
+	DecisionProvider    string
 	DecisionTimeout     time.Duration
 	QPS                 float64
 	Burst               int
 
 	Reflection                bool
+	ReflectionProvider        string
 	ReflectionModel           string
 	ReflectionInterval        time.Duration
 	ReflectionCheckInterval   time.Duration
@@ -77,6 +84,8 @@ type Config struct {
 	ReflectionPredictions     string
 
 	UI             bool
+	ChatOnly       bool
+	UIStateSource  string
 	ChatProvider   string
 	ChatModel      string
 	OllamaURL      string
@@ -118,11 +127,13 @@ func Default() Config {
 		ThresholdWarning:    0.2,
 		ThresholdCritical:   0.5,
 		DecisionsSeverity:   true,
+		DecisionProvider:    ProviderGemini,
 		DecisionTimeout:     20 * time.Second,
 		QPS:                 50,
 		Burst:               100,
 
 		Reflection:                true,
+		ReflectionProvider:        ProviderGemini,
 		ReflectionModel:           "gemini-3.8-flash",
 		ReflectionInterval:        3 * time.Hour,
 		ReflectionCheckInterval:   10 * time.Minute,
@@ -216,6 +227,8 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 		"Blast-radius lower bound for a critical issue (default 0.5, inclusive).")
 	fs.BoolVar(&c.DecisionsSeverity, "decisions-severity", c.DecisionsSeverity,
 		"Run the decision model (gemini-decision-1) on new issues (decisions.severity). On by default. If off, Gemini is disabled, the call fails, or it exceeds --decision-timeout, the starting severity stays.")
+	fs.StringVar(&c.DecisionProvider, "decision-provider", c.DecisionProvider,
+		"Provider for severity decisions: gemini (default) or ollama. Ollama uses --ollama-model.")
 	fs.DurationVar(&c.DecisionTimeout, "decision-timeout", c.DecisionTimeout,
 		"Timeout for a decision-model call (default 20s). On timeout the starting severity stays.")
 	fs.Float64Var(&c.QPS, "qps", c.QPS,
@@ -224,9 +237,11 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 		"Burst size for API server rate limiting.")
 
 	fs.BoolVar(&c.Reflection, "reflection", c.Reflection,
-		"Run the reflection loop (needs --gemini and the x-ray pipeline). On by default; --reflection=false disables it entirely.")
+		"Run the reflection loop (needs its provider and the x-ray pipeline). On by default; --reflection=false disables it entirely.")
+	fs.StringVar(&c.ReflectionProvider, "reflection-provider", c.ReflectionProvider,
+		"Provider for reflection: gemini (default) or ollama. Ollama supports tool calls and uses --reflection-model.")
 	fs.StringVar(&c.ReflectionModel, "reflection-model", c.ReflectionModel,
-		"Gemini model for reflection passes (Models.GenerateContent with function calling). Default gemini-3.8-flash.")
+		"Model for reflection passes. Default gemini-3.8-flash; set qwen3:8b with --reflection-provider=ollama.")
 	fs.DurationVar(&c.ReflectionInterval, "reflection-interval", c.ReflectionInterval,
 		"Scheduled reflection pass interval for workspaces that need review (open issues, resource pressure, or an out-of-date summary). Default 3h.")
 	fs.DurationVar(&c.ReflectionCheckInterval, "reflection-check-interval", c.ReflectionCheckInterval,
@@ -268,6 +283,10 @@ func (c *Config) AddFlags(fs *flag.FlagSet) {
 
 	fs.BoolVar(&c.UI, "ui", c.UI,
 		"Serve the web UI (service graph, events, issues, health, chat, voice) at / on the --mcp-listen server. On by default; needs --mcp-listen.")
+	fs.BoolVar(&c.ChatOnly, "chat-only", c.ChatOnly,
+		"Serve chat and UI tools without watching Events, opening issues, running decisions, or running reflection. Requires an explicit --mcp-allow-tools entry for every upstream MCP server.")
+	fs.StringVar(&c.UIStateSource, "ui-state-source", c.UIStateSource,
+		"Optional base URL of an Alwayson UI whose read-only graph, events, issues, and service-detail endpoints this chat-only UI mirrors. Chat remains local.")
 	fs.StringVar(&c.ChatProvider, "chat-provider", c.ChatProvider,
 		"Provider for UI text chat: gemini (default) or ollama. Ollama chat does not require --gemini; voice remains Gemini-only.")
 	fs.StringVar(&c.ChatModel, "chat-model", c.ChatModel,
@@ -347,22 +366,29 @@ func (c *Config) Validate() error {
 	if c.GeminiTimeout < 0 {
 		return fmt.Errorf("invalid --gemini-timeout %s (must be >= 0)", c.GeminiTimeout)
 	}
-	c.ChatProvider = strings.ToLower(strings.TrimSpace(c.ChatProvider))
-	switch c.ChatProvider {
-	case ChatProviderGemini:
-		if strings.TrimSpace(c.ChatModel) == "" {
-			return fmt.Errorf("--chat-model must be non-empty when --chat-provider=gemini")
-		}
-	case ChatProviderOllama:
+	c.ChatProvider = normalizeProvider(c.ChatProvider)
+	c.DecisionProvider = normalizeProvider(c.DecisionProvider)
+	c.ReflectionProvider = normalizeProvider(c.ReflectionProvider)
+	if err := validateProvider("--chat-provider", c.ChatProvider); err != nil {
+		return err
+	}
+	if err := validateProvider("--decision-provider", c.DecisionProvider); err != nil {
+		return err
+	}
+	if err := validateProvider("--reflection-provider", c.ReflectionProvider); err != nil {
+		return err
+	}
+	if c.ChatProvider == ProviderGemini && strings.TrimSpace(c.ChatModel) == "" {
+		return fmt.Errorf("--chat-model must be non-empty when --chat-provider=gemini")
+	}
+	if c.UsesOllama() {
 		if strings.TrimSpace(c.OllamaModel) == "" {
-			return fmt.Errorf("--ollama-model must be non-empty when --chat-provider=ollama")
+			return fmt.Errorf("--ollama-model must be non-empty when an Ollama provider is selected")
 		}
 		u, err := url.ParseRequestURI(strings.TrimSpace(c.OllamaURL))
 		if err != nil || u.Scheme == "" || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			return fmt.Errorf("invalid --ollama-url %q (want an http:// or https:// URL)", c.OllamaURL)
 		}
-	default:
-		return fmt.Errorf("invalid --chat-provider %q (want gemini or ollama)", c.ChatProvider)
 	}
 	if c.DecisionTimeout < 0 {
 		return fmt.Errorf("invalid --decision-timeout %s (must be >= 0)", c.DecisionTimeout)
@@ -451,6 +477,25 @@ func (c *Config) Validate() error {
 		}
 		allowSeen[key] = struct{}{}
 	}
+	if c.ChatOnly {
+		for _, s := range c.MCPServers {
+			if _, ok := allowSeen[strings.ToLower(strings.TrimSpace(s.Name))]; !ok {
+				return fmt.Errorf("--chat-only requires --mcp-allow-tools for server %q", s.Name)
+			}
+		}
+	}
+	if source := strings.TrimSpace(c.UIStateSource); source != "" {
+		if !c.ChatOnly {
+			return fmt.Errorf("--ui-state-source requires --chat-only")
+		}
+		u, err := url.ParseRequestURI(source)
+		if err != nil || u.Scheme == "" || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("invalid --ui-state-source %q (want an http:// or https:// URL)", c.UIStateSource)
+		}
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+			return fmt.Errorf("invalid --ui-state-source %q (must be a bare base URL)", c.UIStateSource)
+		}
+	}
 	return nil
 }
 
@@ -465,9 +510,34 @@ func (c Config) ActiveChatModel() string {
 // ChatUsageModel keeps local Ollama usage separate from similarly named remote models.
 func (c Config) ChatUsageModel() string {
 	if strings.EqualFold(c.ChatProvider, ChatProviderOllama) {
-		return "ollama/" + localOllamaModel(c.OllamaModel)
+		return c.OllamaUsageModel()
 	}
 	return c.ActiveChatModel()
+}
+
+// OllamaUsageModel is the common accounting name for a local Ollama model.
+func (c Config) OllamaUsageModel() string {
+	return "ollama/" + localOllamaModel(c.OllamaModel)
+}
+
+// UsesOllama reports whether any model path is configured for Ollama.
+func (c Config) UsesOllama() bool {
+	return c.ChatProvider == ProviderOllama ||
+		c.DecisionProvider == ProviderOllama ||
+		c.ReflectionProvider == ProviderOllama
+}
+
+func normalizeProvider(provider string) string {
+	return strings.ToLower(strings.TrimSpace(provider))
+}
+
+func validateProvider(flagName, provider string) error {
+	switch provider {
+	case ProviderGemini, ProviderOllama:
+		return nil
+	default:
+		return fmt.Errorf("invalid %s %q (want gemini or ollama)", flagName, provider)
+	}
 }
 
 func localOllamaModel(model string) string {

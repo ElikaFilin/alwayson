@@ -94,6 +94,49 @@ func TestToolEndpointTypesArgs(t *testing.T) {
 	}
 }
 
+func TestStateSourceMirrorsOnlyDashboardState(t *testing.T) {
+	var gotPath, gotQuery string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte(`{"issues":[{"issue_id":"iss-1"}],"total":1}`))
+	}))
+	defer upstream.Close()
+
+	proxy, err := NewStateProxy(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(Handler(Options{StateSource: proxy}))
+	defer srv.Close()
+
+	res, err := http.Get(srv.URL + "/api/issues?status=open&limit=5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || gotPath != "/api/issues" || gotQuery != "status=open&limit=5" {
+		t.Fatalf("status=%d upstream=%s?%s", res.StatusCode, gotPath, gotQuery)
+	}
+	if string(body) != `{"issues":[{"issue_id":"iss-1"}],"total":1}` {
+		t.Fatalf("body=%s", body)
+	}
+	if res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("cache-control=%q", res.Header.Get("Cache-Control"))
+	}
+
+	res, err = http.Post(srv.URL+"/api/issues", "application/json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST state endpoint status=%d", res.StatusCode)
+	}
+}
+
 func TestGraph(t *testing.T) {
 	svcs := services{
 		{Name: "checkout", Tier: 1, TierKnown: true, Upstream: []string{"payments", "db"}, Downstream: []string{"web"}},
